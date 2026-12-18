@@ -1,6 +1,7 @@
 //! 在单一虚拟桌面窗口上显示各屏快照，拖动跨越不同缩放率的屏幕时仍保持物理坐标连续。
 use super::*;
-use selection::{Area, Drag, Mode};
+use selection::{Area, Mode};
+use snap::{Region, Selection};
 use ui::*;
 
 // 32 位色深下每个会话复用 2 MiB，避免大选区拖动时逐帧申请整屏位图。
@@ -139,10 +140,11 @@ pub(crate) struct Overlay {
     frames: Vec<capture::Surface>,
     /// 首次绘制时按需创建，退出截图时释放。
     buffer: Option<BackBuffer>,
-    /// 选区相对窗口左上角的像素范围。
-    area: Area,
-    /// 拖动时存在，松开左键后清空。
-    drag: Option<Drag>,
+    /// 本轮截图的窗口几何快照，无外部句柄或控件文字。
+    regions: Vec<Region>,
+    selection: Selection,
+    /// 只有已经画到屏幕的预览才能通过单击锁定。
+    painted: Option<Area>,
     /// 写入失败时展示的操作提示。
     error: Option<&'static str>,
     /// 截图前的前台窗口，结束时尝试还原焦点。
@@ -158,22 +160,29 @@ impl Overlay {
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         );
         let previous = GetForegroundWindow();
+        let regions = window_bounds::snapshot(bounds);
         let frames = capture::desktop(bounds)?;
+        let mut pt = POINT::default();
+        let preview = if GetCursorPos(&mut pt) != 0 && bounds.has(pt.x, pt.y) {
+            snap::pick(&regions, (pt.x - bounds.l, pt.y - bounds.t))
+        } else {
+            None
+        };
         Some(Self {
             bounds,
             frames,
             buffer: None,
             previous,
-            area: Area::default(),
-            drag: None,
+            regions,
+            selection: Selection::Hover(preview.unwrap_or_default()),
+            painted: None,
             error: None,
         })
     }
     fn limits(&self) -> Area {
         Area::at(0, 0, self.bounds.w(), self.bounds.h())
     }
-    unsafe fn layout(&self) -> (Area, Area, i32) {
-        let a = self.area;
+    unsafe fn layout(&self, a: Area) -> (Area, Area, i32) {
         let p = POINT {
             x: self.bounds.l + a.r - 1,
             y: self.bounds.t + a.b - 1,
@@ -222,7 +231,8 @@ impl Overlay {
     }
     /// 无法呈现冻结画面时结束会话，避免用户在过期的选区上确认。
     unsafe fn paint(&mut self, hw: HWND) -> bool {
-        let (bar, label, dpi) = self.layout();
+        let area = self.selection.display();
+        let (bar, label, dpi) = self.layout(area);
         let mut p = Paint::begin(hw, dpi);
         let screen = p.dc;
         let mut clip = RECT::default();
@@ -248,7 +258,7 @@ impl Overlay {
                 continue;
             }
             if !paint_region(screen, self.buffer.as_ref(), r, |dc, tile| {
-                if !draw_frame(dc, f.dc, f.area, tile, self.area) {
+                if !draw_frame(dc, f.dc, f.area, tile, area) {
                     return false;
                 }
                 p.dc = dc;
@@ -259,11 +269,15 @@ impl Overlay {
                 return false;
             }
         }
+        self.painted = match self.selection {
+            Selection::Hover(a) if a.valid() => Some(a),
+            _ => None,
+        };
         true
     }
 
     unsafe fn draw_controls(&self, p: &Paint, bar: Area, label: Area, tile: Area) {
-        let a = self.area;
+        let a = self.selection.display();
         let s = |n| p.s(n);
         let dc = p.dc;
         if !a.valid() {
@@ -294,7 +308,7 @@ impl Overlay {
                 true,
             );
         }
-        if self.drag.is_some() {
+        if self.selection.selected().is_none() {
             return;
         }
         for (x, y, dx, dy) in a.handles() {
@@ -328,10 +342,10 @@ impl Overlay {
         }
     }
     unsafe fn confirm(&mut self, hw: HWND) -> bool {
-        if !self.area.valid() || self.drag.is_some() {
+        let Some(area) = self.selection.selected() else {
             return false;
-        }
-        match capture::copy(hw, &self.frames, self.area) {
+        };
+        match capture::copy(hw, &self.frames, area) {
             Ok(()) => true,
             Err(msg) => {
                 self.error = Some(msg);
@@ -340,6 +354,113 @@ impl Overlay {
             }
         }
     }
+    /// 预览与拖动都只刷新变化前后的矩形和尺寸标签。工具栏出现或消失时完整刷新。
+    unsafe fn redraw(&self, hw: HWND, previous: Selection) {
+        if previous.selected().is_some() != self.selection.selected().is_some() {
+            InvalidateRect(hw, null(), 0);
+            return;
+        }
+        let old = previous.display();
+        let new = self.selection.display();
+        if old == new {
+            return;
+        }
+        for area in [old, new] {
+            if area.valid() {
+                let (_, label, dpi) = self.layout(area);
+                InvalidateRect(hw, &rect(label), 0);
+                let pad = scale(dpi, 12);
+                let dirty = Area {
+                    l: area.l - pad,
+                    t: area.t - pad,
+                    r: area.r + pad,
+                    b: area.b + pad,
+                };
+                InvalidateRect(hw, &rect(dirty), 0);
+            }
+        }
+    }
+
+    /// 容差按手势起点所在屏幕计算，跨屏后沿用。Shift 允许跳过吸附直接画小选区。
+    unsafe fn tolerance(&self, point: (i32, i32)) -> Option<(i32, i32)> {
+        let Selection::Hover(a) = self.selection else {
+            return None;
+        };
+        if self.painted != Some(a)
+            || GetKeyState(VK_SHIFT as i32) < 0
+            || snap::pick(&self.regions, point) != Some(a)
+        {
+            return None;
+        }
+        let p = POINT {
+            x: self.bounds.l + point.0,
+            y: self.bounds.t + point.1,
+        };
+        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96, 96);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        Some((
+            GetSystemMetricsForDpi(SM_CXDRAG, dx).max(0),
+            GetSystemMetricsForDpi(SM_CYDRAG, dy).max(0),
+        ))
+    }
+
+    unsafe fn pointer(&mut self, hw: HWND, msg: u32, (x, y): (i32, i32)) -> bool {
+        let previous = self.selection;
+        if previous.active() {
+            let release = msg == WM_LBUTTONUP;
+            self.selection.track((x, y), self.limits(), release);
+            // 先结束手势，再释放捕获，避免同步 WM_CAPTURECHANGED 误撤销选区。
+            if release && GetCapture() == hw {
+                ReleaseCapture();
+            }
+        } else if msg != WM_LBUTTONUP {
+            let (toolbar, mode) = if let Some(area) = previous.selected() {
+                let (bar, _, dpi) = self.layout(area);
+                let toolbar = bar.has(x, y).then_some(x < bar.l + scale(dpi, 85));
+                (toolbar, area.hit(x, y, scale(dpi, 8)))
+            } else {
+                (None, Mode::New)
+            };
+            if msg == WM_MOUSEMOVE {
+                let cursor = if toolbar.is_some() {
+                    IDC_HAND
+                } else {
+                    match mode {
+                        Mode::New => IDC_CROSS,
+                        Mode::Move => IDC_SIZEALL,
+                        Mode::Edge(0, _) => IDC_SIZENS,
+                        Mode::Edge(_, 0) => IDC_SIZEWE,
+                        Mode::Edge(i, j) if i == j => IDC_SIZENWSE,
+                        _ => IDC_SIZENESW,
+                    }
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor));
+            } else {
+                // 整窗锁定后工具栏可能出现在第一击下方，双击仍按选区确认。
+                if msg == WM_LBUTTONDBLCLK && previous.selected().is_some_and(|a| a.has(x, y)) {
+                    return self.confirm(hw);
+                }
+                if let Some(cancel) = toolbar {
+                    return cancel || self.confirm(hw);
+                }
+                let tolerance = self.tolerance((x, y));
+                self.error = None;
+                SetCapture(hw);
+                if GetCapture() != hw {
+                    return false;
+                }
+                self.selection.press((x, y), mode, tolerance);
+            }
+        }
+        if matches!(self.selection, Selection::Hover(_)) {
+            self.selection =
+                Selection::Hover(snap::pick(&self.regions, (x, y)).unwrap_or_default());
+        }
+        self.redraw(hw, previous);
+        false
+    }
+
     /// 返回是否关闭本次截图，取消路径不会接触剪贴板。
     pub(crate) unsafe fn event(&mut self, hw: HWND, msg: u32, key: usize, l: isize) -> bool {
         match msg {
@@ -353,78 +474,12 @@ impl Overlay {
                     return self.confirm(hw);
                 }
             }
+            WM_CAPTURECHANGED if self.selection.active() => {
+                self.selection.cancel_gesture();
+                InvalidateRect(hw, null(), 0);
+            }
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                let (mut x, mut y) = (l as i16 as i32, (l >> 16) as i16 as i32);
-                // 最后一列与最后一行的边界位于最后一个可见像素之外。
-                if self.drag.is_some() {
-                    if x == self.bounds.w() - 1 {
-                        x += 1
-                    }
-                    if y == self.bounds.h() - 1 {
-                        y += 1
-                    }
-                }
-                let (bar, old_label, dpi) = self.layout();
-                let toolbar = self.area.valid() && bar.has(x, y) && self.drag.is_none();
-                let mode = self.area.hit(x, y, scale(dpi, 8));
-                if msg == WM_MOUSEMOVE && self.drag.is_none() {
-                    let cursor = if toolbar {
-                        IDC_HAND
-                    } else {
-                        match mode {
-                            Mode::New => IDC_CROSS,
-                            Mode::Move => IDC_SIZEALL,
-                            Mode::Edge(0, _) => IDC_SIZENS,
-                            Mode::Edge(_, 0) => IDC_SIZEWE,
-                            Mode::Edge(i, j) if i == j => IDC_SIZENWSE,
-                            _ => IDC_SIZENESW,
-                        }
-                    };
-                    SetCursor(LoadCursorW(null_mut(), cursor));
-                    return false;
-                }
-                if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
-                    if toolbar {
-                        if x < bar.l + scale(dpi, 85) {
-                            return true;
-                        }
-                        return self.confirm(hw);
-                    }
-                    if msg == WM_LBUTTONDBLCLK && self.area.has(x, y) {
-                        return self.confirm(hw);
-                    }
-                    self.error = None;
-                    self.drag = Some(Drag {
-                        original: self.area,
-                        start: (x, y, mode),
-                    });
-                    SetCapture(hw);
-                }
-                if let Some(d) = self.drag {
-                    let old = self.area;
-                    self.area = d.update(x, y, self.limits());
-                    if msg == WM_LBUTTONUP {
-                        self.drag = None;
-                        ReleaseCapture();
-                    }
-                    // 拖动中只重绘新旧选区和尺寸标签所在区域。
-                    if msg == WM_MOUSEMOVE && old.valid() && self.area.valid() {
-                        InvalidateRect(hw, &rect(old_label), 0);
-                        InvalidateRect(hw, &rect(self.layout().1), 0);
-                        for a in [old, self.area] {
-                            let pad = scale(dpi, 12);
-                            let dirty = Area {
-                                l: a.l - pad,
-                                t: a.t - pad,
-                                r: a.r + pad,
-                                b: a.b + pad,
-                            };
-                            InvalidateRect(hw, &rect(dirty), 0);
-                        }
-                    } else {
-                        InvalidateRect(hw, null(), 0);
-                    }
-                }
+                return self.pointer(hw, msg, (l as i16 as i32, (l >> 16) as i16 as i32));
             }
             _ => {}
         }

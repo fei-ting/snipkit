@@ -233,7 +233,8 @@ impl App {
             if *w == hw {
                 match msg {
                     WM_PAINT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
-                    | WM_RBUTTONDOWN | WM_MOUSEMOVE | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CLOSE => {
+                    | WM_RBUTTONDOWN | WM_MOUSEMOVE | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CLOSE
+                    | WM_CAPTURECHANGED => {
                         if session.event(hw, msg, k, l) {
                             self.close_shot(true)
                         }

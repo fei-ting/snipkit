@@ -5,8 +5,10 @@ mod overlay;
 mod selection;
 mod settings;
 mod settings_window;
+mod snap;
 mod tray;
 mod ui;
+mod window_bounds;
 
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
