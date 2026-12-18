@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod automation;
 mod capture;
 mod overlay;
 mod selection;

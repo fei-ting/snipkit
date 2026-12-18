@@ -1,7 +1,7 @@
 //! 在单一虚拟桌面窗口上显示各屏快照，拖动跨越不同缩放率的屏幕时仍保持物理坐标连续。
 use super::*;
 use selection::{Area, Mode};
-use snap::{Region, Selection};
+use snap::{Levels, Selection};
 use ui::*;
 
 // 32 位色深下每个会话复用 2 MiB，避免大选区拖动时逐帧申请整屏位图。
@@ -140,8 +140,10 @@ pub(crate) struct Overlay {
     frames: Vec<capture::Surface>,
     /// 首次绘制时按需创建，退出截图时释放。
     buffer: Option<BackBuffer>,
-    /// 本轮截图的窗口几何快照，无外部句柄或控件文字。
-    regions: Vec<Region>,
+    /// 冻结前的窗口几何快照与目标标识，查询只在悬停时进行。
+    regions: window_bounds::Snapshot,
+    levels: Levels,
+    inspector: automation::Inspector,
     selection: Selection,
     /// 只有已经画到屏幕的预览才能通过单击锁定。
     painted: Option<Area>,
@@ -163,18 +165,19 @@ impl Overlay {
         let regions = window_bounds::snapshot(bounds);
         let frames = capture::desktop(bounds)?;
         let mut pt = POINT::default();
-        let preview = if GetCursorPos(&mut pt) != 0 && bounds.has(pt.x, pt.y) {
-            snap::pick(&regions, (pt.x - bounds.l, pt.y - bounds.t))
-        } else {
-            None
-        };
+        let mut levels = Levels::default();
+        if GetCursorPos(&mut pt) != 0 && bounds.has(pt.x, pt.y) {
+            levels.hover(&regions.roots, (pt.x - bounds.l, pt.y - bounds.t));
+        }
         Some(Self {
             bounds,
             frames,
             buffer: None,
             previous,
             regions,
-            selection: Selection::Hover(preview.unwrap_or_default()),
+            selection: Selection::Hover(levels.current()),
+            levels,
+            inspector: automation::Inspector::default(),
             painted: None,
             error: None,
         })
@@ -273,7 +276,18 @@ impl Overlay {
             Selection::Hover(a) if a.valid() => Some(a),
             _ => None,
         };
+        if matches!(self.selection, Selection::Hover(_)) {
+            self.inspect(hw);
+        }
         true
+    }
+
+    fn inspect(&mut self, hw: HWND) {
+        let hit = self
+            .levels
+            .target()
+            .map(|(i, point)| (self.regions.targets[i], point));
+        self.inspector.request(hw as usize, self.bounds, hit);
     }
 
     unsafe fn draw_controls(&self, p: &Paint, bar: Area, label: Area, tile: Area) {
@@ -382,16 +396,22 @@ impl Overlay {
     }
 
     /// 容差按手势起点所在屏幕计算，跨屏后沿用。Shift 允许跳过吸附直接画小选区。
-    unsafe fn tolerance(&self, point: (i32, i32)) -> Option<(i32, i32)> {
-        let Selection::Hover(a) = self.selection else {
-            return None;
-        };
-        if self.painted != Some(a)
+    unsafe fn tolerance(&mut self, point: (i32, i32)) -> Option<(i32, i32)> {
+        let a = self.painted?;
+        if !matches!(self.selection, Selection::Hover(_))
             || GetKeyState(VK_SHIFT as i32) < 0
-            || snap::pick(&self.regions, point) != Some(a)
+            || !a.has(point.0, point.1)
+            || self
+                .regions
+                .roots
+                .iter()
+                .position(|r| r.area.has(point.0, point.1))
+                != self.levels.target().map(|v| v.0)
         {
             return None;
         }
+        // READY 和下一次 WM_PAINT 之间也可能收到按下，只锁定用户已经看到的层级。
+        self.selection = Selection::Hover(a);
         let p = POINT {
             x: self.bounds.l + point.0,
             y: self.bounds.t + point.1,
@@ -444,18 +464,21 @@ impl Overlay {
                 if let Some(cancel) = toolbar {
                     return cancel || self.confirm(hw);
                 }
-                let tolerance = self.tolerance((x, y));
-                self.error = None;
                 SetCapture(hw);
                 if GetCapture() != hw {
                     return false;
                 }
+                let tolerance = self.tolerance((x, y));
+                self.error = None;
                 self.selection.press((x, y), mode, tolerance);
+                self.inspector.request(hw as usize, self.bounds, None);
+                self.levels = Levels::default();
             }
         }
         if matches!(self.selection, Selection::Hover(_)) {
-            self.selection =
-                Selection::Hover(snap::pick(&self.regions, (x, y)).unwrap_or_default());
+            self.levels.hover(&self.regions.roots, (x, y));
+            self.selection = Selection::Hover(self.levels.current());
+            self.inspect(hw);
         }
         self.redraw(hw, previous);
         false
@@ -465,6 +488,27 @@ impl Overlay {
     pub(crate) unsafe fn event(&mut self, hw: HWND, msg: u32, key: usize, l: isize) -> bool {
         match msg {
             WM_PAINT => return !self.paint(hw),
+            automation::READY if matches!(self.selection, Selection::Hover(_)) => {
+                if let Some(details) = self.inspector.take() {
+                    let previous = self.selection;
+                    self.levels.merge(&self.regions.roots, &details);
+                    self.selection = Selection::Hover(self.levels.current());
+                    self.redraw(hw, previous);
+                }
+            }
+            WM_MOUSEWHEEL if matches!(self.selection, Selection::Hover(_)) => {
+                // 滚轮消息携带屏幕坐标，与鼠标移动的客户区坐标不同。
+                let point = (
+                    l as i16 as i32 - self.bounds.l,
+                    (l >> 16) as i16 as i32 - self.bounds.t,
+                );
+                let previous = self.selection;
+                self.levels.hover(&self.regions.roots, point);
+                self.levels.wheel((key >> 16) as i16);
+                self.selection = Selection::Hover(self.levels.current());
+                self.inspect(hw);
+                self.redraw(hw, previous);
+            }
             WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE => return true,
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if key == VK_ESCAPE as usize {

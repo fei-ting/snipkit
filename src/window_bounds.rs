@@ -44,7 +44,7 @@ unsafe fn visible_info(hw: HWND) -> Option<WINDOWINFO> {
 }
 
 /// 仅用于顶层窗口。排除其他虚拟桌面、桌面壁纸和本进程，保留真正可见的弹窗。
-unsafe fn frame(hw: HWND, fallback: RECT) -> Option<RECT> {
+unsafe fn frame(hw: HWND, fallback: RECT) -> Option<(RECT, u32)> {
     let mut pid = 0;
     if GetWindowThreadProcessId(hw, &mut pid) == 0 || pid == GetCurrentProcessId() {
         return None;
@@ -79,9 +79,9 @@ unsafe fn frame(hw: HWND, fallback: RECT) -> Option<RECT> {
         && rect.left < rect.right
         && rect.top < rect.bottom
     {
-        Some(rect)
+        Some((rect, pid))
     } else {
-        Some(fallback)
+        Some((fallback, pid))
     }
 }
 
@@ -130,9 +130,49 @@ impl Scan {
     }
 }
 
+/// 借用的窗口标识只用于重新核对目标。完整外框包含屏幕外的部分。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub handle: usize,
+    pid: u32,
+    pub bounds: Area,
+}
+
+impl Target {
+    fn new(hw: HWND, pid: u32, rect: RECT) -> Self {
+        Self {
+            handle: hw as usize,
+            pid,
+            bounds: Area {
+                l: rect.left,
+                t: rect.top,
+                r: rect.right,
+                b: rect.bottom,
+            },
+        }
+    }
+
+    /// UIA 读取的是实时窗口。拒绝关联进程改变或已经移动、隐藏的窗口。
+    pub(crate) fn unchanged(self) -> bool {
+        unsafe {
+            let hw = self.handle as HWND;
+            visible_info(hw)
+                .and_then(|info| frame(hw, info.rcWindow))
+                .is_some_and(|(rect, pid)| Self::new(hw, pid, rect) == self)
+        }
+    }
+}
+
+/// 同一轮枚举中的根区域与对应的查询目标，内部几何模块不接触 HWND。
+#[derive(Default)]
+pub(crate) struct Snapshot {
+    pub roots: Vec<Region>,
+    pub targets: Vec<Target>,
+}
+
 /// 在具备 Per-Monitor DPI 感知的 UI 线程调用，desktop 为虚拟桌面物理范围。
 /// 即使遍历提前结束，已采集的前方窗口仍可使用，其他位置可自由框选。
-pub(crate) unsafe fn snapshot(desktop: Area) -> Vec<Region> {
+pub(crate) unsafe fn snapshot(desktop: Area) -> Snapshot {
     let mut scan = Scan {
         desktop,
         started: Instant::now(),
@@ -141,13 +181,16 @@ pub(crate) unsafe fn snapshot(desktop: Area) -> Vec<Region> {
     let limits = Area::at(0, 0, desktop.w(), desktop.h());
     let shell = GetShellWindow();
     let mut roots = Vec::new();
+    let mut targets = Vec::new();
     let mut clients = Vec::new();
     let mut hw = GetTopWindow(null_mut());
     while scan.visit(hw, MAX_ROOTS) {
         if hw != shell {
             if let Some(info) = visible_info(hw) {
-                if let Some(area) = frame(hw, info.rcWindow).and_then(|r| local(r, desktop, limits))
-                {
+                if let Some((area, target)) = frame(hw, info.rcWindow).and_then(|(r, pid)| {
+                    local(r, desktop, limits).map(|a| (a, Target::new(hw, pid, r)))
+                }) {
+                    targets.push(target);
                     if let Some(client) = local(info.rcClient, desktop, area) {
                         clients.push((roots.len(), hw, client));
                     }
@@ -164,7 +207,7 @@ pub(crate) unsafe fn snapshot(desktop: Area) -> Vec<Region> {
     for (index, hw, client) in clients {
         roots[index].children = scan.children(hw, client, 0, limit);
     }
-    roots
+    Snapshot { roots, targets }
 }
 
 #[cfg(test)]

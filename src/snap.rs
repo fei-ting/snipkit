@@ -7,23 +7,133 @@ pub(crate) struct Region {
     pub children: Vec<Region>,
 }
 
-/// 仅沿鼠标点最前方的一条路径细化，遮挡或过小的子控件回退到可用父级。
-pub(crate) fn pick(roots: &[Region], (x, y): (i32, i32)) -> Option<Area> {
-    let index = roots.iter().position(|r| r.area.has(x, y))?;
-    let root = &roots[index];
-    let covered = |a: Area| roots[..index].iter().any(|r| r.area.intersect(a).valid());
-    Some(refine(&root.children, (x, y), root.area, &covered))
+/// 当前鼠标下从整窗到最小内容块的嵌套链。滚轮位置和手动选择只在悬停期间有效。
+#[derive(Default)]
+pub(crate) struct Levels {
+    point: (i32, i32),
+    root: Option<usize>,
+    chain: Vec<Area>,
+    details: Vec<Area>,
+    index: usize,
+    manual: bool,
+    remainder: i32,
 }
 
-/// 采集时已限制树深。沿路径借用每层的遮挡判断，鼠标移动时无需分配候选列表。
+impl Levels {
+    /// 鼠标位置和根窗口都以冻结快照为准。
+    pub(crate) fn target(&self) -> Option<(usize, (i32, i32))> {
+        Some((self.root?, self.point))
+    }
+
+    /// 空白位置没有自动选区。
+    pub(crate) fn current(&self) -> Area {
+        self.chain.get(self.index).copied().unwrap_or_default()
+    }
+
+    /// 在已显示区域内移动时保留细分结果，离开顶层窗口立即丢弃。
+    pub(crate) fn hover(&mut self, roots: &[Region], point: (i32, i32)) {
+        let root = roots.iter().position(|r| r.area.has(point.0, point.1));
+        if root != self.root {
+            self.details.clear();
+            self.manual = false;
+            self.remainder = 0;
+        }
+        self.root = root;
+        self.point = point;
+        self.rebuild(roots);
+    }
+
+    /// 新结果只补充可选层级，不覆盖滚轮已选定的范围。
+    pub(crate) fn merge(&mut self, roots: &[Region], details: &[Area]) {
+        let pinned = self.current();
+        self.details.clear();
+        // 快照不变，即使提供程序第二次返回的树不完整，也应保留用户滚轮选中的层。
+        if self.manual {
+            self.details.push(pinned);
+        }
+        self.details.extend_from_slice(details);
+        self.rebuild(roots);
+    }
+
+    fn rebuild(&mut self, roots: &[Region]) {
+        let previous = self.current();
+        self.chain.clear();
+        let Some(i) = self.root else { return };
+        let root = &roots[i];
+        self.chain.push(root.area);
+        let covered = |a: Area| roots[..i].iter().any(|r| r.area.intersect(a).valid());
+        refine(
+            &root.children,
+            self.point,
+            root.area,
+            &covered,
+            &mut self.chain,
+        );
+        for &area in &self.details {
+            if !area.has(self.point.0, self.point.1)
+                || area.intersect(root.area) != area
+                || area.w() < 48
+                || area.h() < 32
+                || covered(area)
+            {
+                continue;
+            }
+            // 不同来源的同一面板可能差几像素。保留原生边界，拒绝交叉但不包含的矩形。
+            if self.chain.iter().all(|&a| {
+                let overlap = a.intersect(area);
+                (overlap == a || overlap == area)
+                    && (a.w().abs_diff(area.w()) > 4 || a.h().abs_diff(area.h()) > 4)
+            }) {
+                self.chain.push(area);
+            }
+        }
+        self.chain
+            .sort_unstable_by_key(|a| (std::cmp::Reverse(a.w()), std::cmp::Reverse(a.h())));
+        if self.manual {
+            if let Some(index) = self.chain.iter().position(|a| *a == previous) {
+                self.index = index;
+                return;
+            }
+            self.manual = false;
+        }
+        if !previous.has(self.point.0, self.point.1) {
+            self.remainder = 0;
+        }
+        self.index = self.chain.len() - 1;
+    }
+
+    /// 正向滚动扩大范围，负向缩小，累加高精度滚轮不足一格的增量。
+    pub(crate) fn wheel(&mut self, delta: i16) {
+        if self.chain.is_empty() {
+            return;
+        }
+        self.remainder += i32::from(delta);
+        let steps = self.remainder / 120;
+        self.remainder %= 120;
+        if steps != 0 {
+            self.index = (self.index as i32 - steps).clamp(0, self.chain.len() as i32 - 1) as usize;
+            self.manual = true;
+        }
+    }
+}
+
+#[cfg(test)]
+fn pick(roots: &[Region], point: (i32, i32)) -> Option<Area> {
+    let mut levels = Levels::default();
+    levels.hover(roots, point);
+    levels.target().map(|_| levels.current())
+}
+
+/// 采集时已限制树深。沿路径借用每层的遮挡判断，复用当前候选列表。
 fn refine(
     layer: &[Region],
     point: (i32, i32),
     parent: Area,
     covered: &dyn Fn(Area) -> bool,
-) -> Area {
+    chain: &mut Vec<Area>,
+) {
     let Some(i) = layer.iter().position(|r| r.area.has(point.0, point.1)) else {
-        return parent;
+        return;
     };
     let node = &layer[i];
     let a = node.area;
@@ -35,11 +145,12 @@ fn refine(
         && (parent.w() - a.w() > 4 || parent.h() - a.h() > 4)
         && !obscured(a)
     {
+        chain.push(a);
         a
     } else {
         parent
     };
-    refine(&node.children, point, choice, &obscured)
+    refine(&node.children, point, choice, &obscured, chain)
 }
 
 /// 只有 Selected 能写入剪贴板。预览与待判定都不参与移动、缩放或工具栏命中。
@@ -167,6 +278,60 @@ mod tests {
 
     fn region(area: Area, children: Vec<Region>) -> Region {
         Region { area, children }
+    }
+
+    #[test]
+    fn content_chain_deduplicates_hosts_and_switches_both_ways() {
+        let roots = [region(SCREEN, vec![region(PANEL, vec![])])];
+        let picture = Area::at(160, 160, 200, 120);
+        let mut levels = Levels::default();
+        levels.hover(&roots, (200, 200));
+        levels.merge(&roots, &[PANEL, Area::at(101, 91, 698, 558), picture]);
+        assert_eq!(levels.current(), picture);
+        levels.wheel(60);
+        assert_eq!(levels.current(), picture);
+        levels.wheel(60);
+        assert_eq!(levels.current(), PANEL);
+        levels.wheel(120);
+        assert_eq!(levels.current(), SCREEN);
+        levels.wheel(-240);
+        assert_eq!(levels.current(), picture);
+    }
+
+    #[test]
+    fn manual_content_level_survives_partial_refresh_until_pointer_leaves() {
+        let roots = [region(SCREEN, vec![])];
+        let mut levels = Levels::default();
+        levels.hover(&roots, (200, 200));
+        let image = Area::at(160, 160, 200, 120);
+        levels.merge(&roots, &[PANEL, image]);
+        levels.wheel(120);
+        assert_eq!(levels.current(), PANEL);
+        levels.merge(&roots, &[image]);
+        assert_eq!(levels.current(), PANEL);
+        levels.hover(&roots, (900, 700));
+        assert_eq!(levels.current(), SCREEN);
+    }
+
+    #[test]
+    fn late_results_do_not_override_wheel_or_cross_windows() {
+        let roots = [
+            region(PANEL, vec![region(Area::at(120, 120, 500, 400), vec![])]),
+            region(SCREEN, vec![]),
+        ];
+        let mut levels = Levels::default();
+        levels.hover(&roots, (200, 200));
+        levels.wheel(120);
+        let picture = Area::at(160, 160, 200, 120);
+        levels.merge(&roots, &[picture]);
+        assert_eq!(levels.current(), PANEL);
+        levels.hover(&roots, (201, 200));
+        assert_eq!(levels.current(), PANEL);
+        levels.wheel(-120);
+        assert_eq!(levels.current(), Area::at(120, 120, 500, 400));
+        levels.hover(&roots, (1000, 400));
+        levels.merge(&roots, &[picture, Area::at(200, 120, 1000, 500)]);
+        assert_eq!(levels.current(), SCREEN);
     }
 
     #[test]

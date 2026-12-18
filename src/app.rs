@@ -232,9 +232,18 @@ impl App {
         if let Some((w, session)) = self.shot.as_mut() {
             if *w == hw {
                 match msg {
-                    WM_PAINT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
-                    | WM_RBUTTONDOWN | WM_MOUSEMOVE | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CLOSE
-                    | WM_CAPTURECHANGED => {
+                    WM_PAINT
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK
+                    | WM_RBUTTONDOWN
+                    | WM_MOUSEMOVE
+                    | WM_KEYDOWN
+                    | WM_SYSKEYDOWN
+                    | WM_CLOSE
+                    | WM_CAPTURECHANGED
+                    | WM_MOUSEWHEEL
+                    | automation::READY => {
                         if session.event(hw, msg, k, l) {
                             self.close_shot(true)
                         }
