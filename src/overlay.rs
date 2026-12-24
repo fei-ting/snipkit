@@ -507,18 +507,18 @@ impl Overlay {
         }
         layout.draw(dc, &self.toolbar, &self.editor, self.error, tile);
     }
-    /// 在排版范围外侧画虚线，深色外沿保证浅色背景下也能辨认边框。
+    /// 在排版范围外侧绘制黑色虚线。
     unsafe fn draw_text_frame(&self, p: &Paint, a: Area, tile: Area) {
         let dpi = self.monitor((a.l, a.t)).1;
         let dash = scale(dpi, 5);
         let step = (dash + scale(dpi, 3)) as usize;
         let draw = |segment: Area, dx, dy| {
             if segment.intersect(tile).valid() {
-                p.fill(segment, MINT);
+                p.fill(segment, 0);
             }
             let edge = segment.shift(dx, dy);
             if edge.intersect(tile).valid() {
-                p.fill(edge, TEAL);
+                p.fill(edge, 0);
             }
         };
         for x in (a.l..a.r).step_by(step) {
@@ -1453,6 +1453,10 @@ mod input_tests {
                     let tile = Area::at(60, 60, 260, 150);
                     // 无真实帧，预览底色由 read_region 按屏幕间隙填黑。
                     assert!(o.preview(paint.dc, area, tile));
+                    if state == 0 {
+                        // 在白底上区分黑色虚线和透明间隔。
+                        paint.fill(Area::at(110, 88, 35, 2), WHITE);
+                    }
                     o.draw_controls(
                         &paint,
                         &o.layout(area),
@@ -1464,7 +1468,10 @@ mod input_tests {
                     if state == 0 {
                         assert_eq!(pixel(90, 105), color(COLORS[0]));
                         assert_eq!(pixel(123, 90), color(0));
-                        assert!((110..145).any(|x| pixel(x, 89) == color(MINT)));
+                        for y in [88, 89] {
+                            assert!((110..145).any(|x| pixel(x, y) == color(0)));
+                            assert!((110..145).any(|x| pixel(x, y) == color(WHITE)));
+                        }
                         assert_eq!(pixel(150, 145), color(0));
                         for (x, y) in o.editor.current().unwrap().handles() {
                             assert_eq!(pixel(x, y), color(MINT));
