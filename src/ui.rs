@@ -21,7 +21,8 @@ pub(crate) fn rect(a: Area) -> RECT {
     }
 }
 pub(crate) fn scale(dpi: i32, n: i32) -> i32 {
-    (n * dpi + 48) / 96
+    // 图标路径使用相对中心的偏移，负值应与正值对称取整。
+    (n * dpi + n.signum() * 48) / 96
 }
 
 /// 作用域结束时提交绘制并归还设备上下文。
@@ -163,4 +164,18 @@ pub(crate) unsafe fn icon() -> HICON {
     DeleteObject(img);
     DeleteObject(mask);
     ico
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dpi_offsets_are_symmetric() {
+        assert_eq!(scale(96, -10), -10);
+        for dpi in [96, 120, 144, 168, 192] {
+            for n in 0..=32 {
+                assert_eq!(scale(dpi, -n), -scale(dpi, n));
+            }
+        }
+    }
 }

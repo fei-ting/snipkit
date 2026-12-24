@@ -357,7 +357,7 @@ impl Overlay {
                     return false;
                 }
                 p.dc = dc;
-                self.draw_controls(&mut p, &layout, label, tile);
+                self.draw_controls(&p, &layout, label, tile);
                 p.dc = screen;
                 true
             }) {
@@ -382,7 +382,7 @@ impl Overlay {
         self.inspector.request(hw as usize, self.bounds, hit);
     }
 
-    unsafe fn draw_controls(&self, p: &mut Paint, layout: &Layout, label: Area, tile: Area) {
+    unsafe fn draw_controls(&self, p: &Paint, layout: &Layout, label: Area, tile: Area) {
         let a = self.selection.display();
         let s = |n| p.s(n);
         let dc = p.dc;
@@ -470,10 +470,7 @@ impl Overlay {
             SelectObject(dc, brush);
             SelectObject(dc, pen);
         }
-        let dpi = p.dpi;
-        p.dpi = layout.dpi;
-        layout.draw(p, &self.toolbar, &self.editor, self.error, tile);
-        p.dpi = dpi;
+        layout.draw(dc, &self.toolbar, &self.editor, self.error, tile);
     }
     fn text_layout(&self, a: Area) -> Option<text::Layout> {
         let d = self

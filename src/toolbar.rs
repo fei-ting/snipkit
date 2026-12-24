@@ -6,10 +6,20 @@ use crate::{
     *,
 };
 
-const GREEN: u32 = 0x04ad65;
-const ACTIVE: u32 = 0xe6f8ef;
-const HOVER: u32 = 0xf0f4f5;
-const EDGE: u32 = 0xd7dfe1;
+mod raster;
+mod vector;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Content {
+    Bar {
+        active: Option<Tool>,
+        undo: bool,
+        clear: bool,
+    },
+    Panel(Tool, Style, Option<Action>),
+    Menu(Tool, Style, Action, usize),
+    Notice(&'static str),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Action {
@@ -59,6 +69,7 @@ pub(crate) struct Toolbar {
     pub hover: Option<Action>,
     pub tooltip: bool,
     pub menu: Option<(Action, usize)>,
+    cache: std::cell::RefCell<raster::Cache>,
 }
 impl Toolbar {
     pub(crate) fn toggle(&mut self, action: Action, e: &Editor) {
@@ -86,12 +97,49 @@ pub(crate) struct Layout {
 fn fit(start: i32, length: i32, lo: i32, hi: i32) -> i32 {
     start.clamp(lo, (hi - length).max(lo))
 }
+/// 控件的局部 DIP 矩形同时供矢量绘制与命中换算使用。
+fn bar_buttons(mut add: impl FnMut(Action, Area)) {
+    add(Grip, Area::at(2, 8, 30, 36));
+    for (i, tool) in TOOLS.iter().enumerate() {
+        add(Pick(*tool), Area::at(38 + 42 * i as i32, 8, 36, 36));
+    }
+    for (action, x, w) in [
+        (Undo, 303, 36),
+        (Clear, 345, 36),
+        (Cancel, 396, 70),
+        (Copy, 470, 66),
+    ] {
+        add(action, Area::at(x, 8, w, 36));
+    }
+}
+fn field(tool: Tool, action: Action) -> Option<Area> {
+    let (x, w) = match (tool, action) {
+        (Mosaic, Size) => (6, 108),
+        (Mosaic, _) => return None,
+        (_, Color) => (6, 49),
+        (Text, Size) => (118, 64),
+        (Text, Bold) => (188, 32),
+        (_, Size) => (61, 107),
+        _ => return None,
+    };
+    Some(Area::at(x, 6, w, 32))
+}
+fn option_area(colors: bool, index: usize) -> Area {
+    let n = index as i32;
+    if colors {
+        Area::at(8 + 34 * (n % 4), 8 + 34 * (n / 4), 34, 34)
+    } else {
+        Area::at(5, 5 + 32 * n, 116, 32)
+    }
+}
+
 impl Layout {
     /// 按手柄所在屏幕或选区右下角所在屏幕布局，主栏与面板均限制在该屏内。
     pub(crate) fn new(screen: Area, dpi: i32, r: Area, t: &Toolbar, e: &Editor) -> Self {
+        // 预留 52 DIP 主栏以及两侧各 234 DIP 的最长字号菜单和间距，保证手动拖到中央后也可展开。
         let dpi = dpi
             .min((screen.w() * 96 / 544).max(1))
-            .min((screen.h() * 96 / 478).max(1));
+            .min((screen.h() * 96 / 536).max(1));
         let s = |n| scale(dpi, n);
         let (w, h, pad) = (s(544), s(52), s(10));
         let (x, y) = t.position.map_or_else(
@@ -114,56 +162,45 @@ impl Layout {
             h,
         );
         let mut buttons = Vec::new();
-        let mut add = |action, x, w| {
-            buttons.push((action, Area::at(bar.l + s(x), bar.t + s(8), s(w), s(36))))
+        let local = |x: i32, y: i32, b: Area| Area {
+            l: x + s(b.l),
+            t: y + s(b.t),
+            r: x + s(b.r),
+            b: y + s(b.b),
         };
-        add(Grip, 2, 29);
-        for (i, tool) in TOOLS.iter().enumerate() {
-            add(Pick(*tool), 38 + 42 * i as i32, 36);
-        }
-        add(Undo, 302, 36);
-        add(Clear, 344, 36);
-        add(Cancel, 396, 70);
-        add(Copy, 470, 66);
+        bar_buttons(|k, b| buttons.push((k, local(bar.l, bar.t, b))));
         let mut panel = None;
         let mut popup = None;
         if let Some((tool, _)) = e.panel().filter(|_| !e.dragging()) {
             let tw = s(match tool {
-                Text => 194,
-                Mosaic => 104,
-                _ => 148,
+                Text => 226,
+                Mosaic => 120,
+                _ => 174,
             });
-            let h = s(38);
+            let h = s(44);
             let anchor = buttons[tool as usize + 1].1;
             let x = fit(anchor.l + anchor.w() / 2 - tw / 2, tw, screen.l, screen.r);
-            let below = bar.b + s(6);
-            let above = bar.t - s(6) - h;
+            let below = bar.b + s(8);
+            let above = bar.t - s(8) - h;
             let down = above < screen.t || below + h <= screen.b && bar.t + bar.b >= r.t + r.b;
             let y = if down { below } else { above };
             panel = Some(Area::at(x, y, tw, h));
-            let field = |left, width| Area::at(x + s(left), y + s(5), s(width), s(28));
-            if tool != Mosaic {
-                buttons.push((Color, field(5, 42)));
-            }
-            let size = match tool {
-                Text => field(97, 54),
-                Mosaic => field(5, 94),
-                _ => field(52, 91),
-            };
-            buttons.push((Size, size));
-            if tool == Text {
-                buttons.push((Bold, field(156, 32)));
+            for k in [Color, Size, Bold] {
+                if let Some(a) = field(tool, k) {
+                    buttons.push((k, local(x, y, a)));
+                }
             }
             if let Some((action, _)) = t.menu {
                 let colors = action == Color;
                 let (w, h) = if colors {
-                    (s(132), s(72))
+                    (s(152), s(84))
                 } else {
-                    (s(108), s(10 + tool.sizes().len() as i32 * 28))
+                    (s(126), s(10 + tool.sizes().len() as i32 * 32))
                 };
-                let mut x = fit(if colors { x } else { size.l }, w, screen.l, screen.r);
-                let below = y + s(44);
-                let above = y - s(6) - h;
+                let left = field(tool, action).map_or(0, |a| a.l);
+                let mut x = fit(x + s(left), w, screen.l, screen.r);
+                let below = y + s(44) + s(8);
+                let above = y - s(8) - h;
                 let y = if down && below + h <= screen.b {
                     below
                 } else if !down && above >= screen.t {
@@ -189,17 +226,7 @@ impl Layout {
                 let y = fit(y, h, screen.t, screen.b);
                 popup = Some(Area::at(x, y, w, h));
                 for i in 0..if colors { 8 } else { tool.sizes().len() } {
-                    let n = i as i32;
-                    let a = if colors {
-                        Area::at(
-                            x + s(6 + 30 * (n % 4)),
-                            y + s(6 + 30 * (n / 4)),
-                            s(30),
-                            s(30),
-                        )
-                    } else {
-                        Area::at(x + s(5), y + s(5 + 28 * n), s(98), s(28))
-                    };
+                    let a = local(x, y, option_area(colors, i));
                     buttons.push((Choice(i), a));
                 }
             }
@@ -237,175 +264,45 @@ impl Layout {
         };
         Area::at(fit(x - w / 2, w, self.screen.l, self.screen.r), y, w, s(32))
     }
-    /// p 只借用本次绘制的 DC。图标以 36 DIP 按钮中心为原点。
+    /// dc 借用自当前遮罩绘制块，缓存键按控件拆分，面板变化不触发主栏重画。
     pub(crate) unsafe fn draw(
         &self,
-        p: &Paint,
+        dc: HDC,
         t: &Toolbar,
         e: &Editor,
-        error: Option<&str>,
+        error: Option<&'static str>,
         tile: Area,
     ) {
-        let s = |v| p.s(v);
-        for a in [Some(self.bar), self.panel, self.popup]
-            .into_iter()
-            .flatten()
-        {
-            if a.intersect(tile).valid() {
-                p.panel(a, 9, WHITE, EDGE);
-            }
-        }
-        if self.bar.intersect(tile).valid() {
-            for x in [32, 293, 391] {
-                p.fill(
-                    Area::at(self.bar.l + s(x), self.bar.t + s(14), 1, s(24)),
-                    EDGE,
-                );
-            }
-        }
-        if let Some(panel) = self.panel.filter(|a| a.intersect(tile).valid()) {
-            if e.panel().is_some_and(|v| v.0 == Text) {
-                p.label(
-                    Area::at(panel.l + s(48), panel.t, s(48), panel.h()),
-                    "宋体",
-                    13,
-                    INK,
-                    false,
-                    true,
-                );
-            }
-        }
-        for &(action, r) in &self.buttons {
-            if !r.intersect(tile).valid() {
-                continue;
-            }
-            let (x, y) = (r.l + r.w() / 2, r.t + r.h() / 2);
-            let over = t.hover == Some(action);
-            let enabled = action.enabled(e);
-            let on = match action {
-                Pick(tool) => e.active == Some(tool) || e.typing() && tool == Text,
-                Bold => e.panel().is_some_and(|v| v.1.bold),
-                Choice(i) => t.menu.is_some_and(|v| v.1 == i),
-                _ => t.menu.is_some_and(|v| v.0 == action),
+        let mut cache = t.cache.borrow_mut();
+        let mut draw = |area: Area, content: Content, hover: Option<Action>| {
+            let key = raster::Key {
+                dpi: self.dpi,
+                size: (area.w(), area.h()),
+                content,
+                hover,
             };
-            let c = if !enabled {
-                0xbcc7c9
-            } else if on {
-                GREEN
-            } else {
-                INK
-            };
-            let bg = if action == Copy {
-                if over {
-                    0x008f52
-                } else {
-                    GREEN
-                }
-            } else if on {
-                ACTIVE
-            } else if enabled && over {
-                0xdfeaec
-            } else if matches!(action, Color | Size) {
-                HOVER
-            } else {
-                WHITE
-            };
-            if bg != WHITE {
-                p.panel(r, 6, bg, bg);
-            }
-            let line = |points: &[Pt]| {
-                p.line(
-                    &points
-                        .iter()
-                        .map(|&(a, b)| (x + s(a), y + s(b)))
-                        .collect::<Vec<_>>(),
-                    c,
-                    2,
-                )
-            };
-            match action {
-                Grip => {
-                    for dx in [-3, 3] {
-                        for dy in [-6, 0, 6] {
-                            p.fill(
-                                Area::at(x + s(dx) - s(1), y + s(dy) - s(1), s(3), s(3)),
-                                0x93a3a6,
-                            );
-                        }
-                    }
-                }
-                Pick(Tool::Rectangle) => line(&[(-10, -8), (10, -8), (10, 8), (-10, 8), (-10, -8)]),
-                Pick(Oval) => ring(p, (x, y), s(11), s(9), c, bg),
-                Pick(Arrow) => {
-                    line(&[(-9, 9), (8, -8), (-4, -8)]);
-                    line(&[(8, -8), (8, 4)]);
-                }
-                Pick(Pen) => {
-                    line(&[(-9, 9), (-8, 4), (6, -10), (10, -6), (-4, 8), (-9, 9)]);
-                    line(&[(2, -6), (6, -2)]);
-                }
-                Pick(Text) => {
-                    line(&[(-9, -6), (-9, -9), (9, -9), (9, -6)]);
-                    line(&[(0, -9), (0, 9)]);
-                    line(&[(-4, 9), (4, 9)]);
-                }
-                Pick(Mosaic) => {
-                    for i in 0..9 {
-                        p.fill(
-                            Area::at(x + s(i % 3 * 7 - 10), y + s(i / 3 * 7 - 10), s(6), s(6)),
-                            if i % 2 == 0 { c } else { 0xa3b1b4 },
-                        );
-                    }
-                }
-                Undo => {
-                    line(&[(-4, -10), (-10, -4), (-4, 2)]);
-                    line(&[
-                        (-10, -4),
-                        (4, -4),
-                        (8, -2),
-                        (10, 2),
-                        (9, 6),
-                        (5, 9),
-                        (-5, 9),
-                    ]);
-                }
-                Clear => {
-                    line(&[(-10, -6), (10, -6)]);
-                    line(&[(-8, -6), (-7, 10), (7, 10), (8, -6)]);
-                    line(&[(-4, -6), (-4, -9), (4, -9), (4, -6)]);
-                    for i in [-3, 3] {
-                        line(&[(i, -2), (i, 6)]);
-                    }
-                }
-                Cancel | Copy => {
-                    let c = if action == Cancel {
-                        line(&[(-25, -6), (-13, 6)]);
-                        line(&[(-25, 6), (-13, -6)]);
-                        INK
-                    } else {
-                        p.line(
-                            &[(x - s(25), y), (x - s(21), y + s(5)), (x - s(12), y - s(5))],
-                            WHITE,
-                            2,
-                        );
-                        WHITE
-                    };
-                    p.label(
-                        Area::at(x - s(9), r.t, s(36), r.h()),
-                        if action == Cancel { "取消" } else { "复制" },
-                        15,
-                        c,
-                        action == Copy,
-                        true,
-                    );
-                }
-                Bold => p.label(r, "B", 15, c, true, true),
-                Color | Size | Choice(_) => {
-                    if let Some((tool, style)) = e.panel() {
-                        field(p, r, action, t, tool, style, on);
-                    }
-                }
-                Background => {}
+            cache.draw(dc, tile.intersect(self.screen), area, key);
+        };
+        let active = if e.typing() { Some(Text) } else { e.active };
+        let bar = Content::Bar {
+            active,
+            undo: Undo.enabled(e),
+            clear: Clear.enabled(e),
+        };
+        draw(
+            self.bar,
+            bar,
+            t.hover
+                .filter(|a| matches!(a, Grip | Pick(_) | Undo | Clear | Cancel | Copy)),
+        );
+        if let (Some(panel), Some((tool, style))) = (self.panel, e.panel()) {
+            draw(
+                panel,
+                Content::Panel(tool, style, t.menu.map(|m| m.0)),
+                t.hover.filter(|a| matches!(a, Color | Size | Bold)),
+            );
+            if let (Some(popup), Some((menu, index))) = (self.popup, t.menu) {
+                draw(popup, Content::Menu(tool, style, menu, index), None);
             }
         }
         let hint = t
@@ -414,116 +311,20 @@ impl Layout {
             .and_then(|a| self.buttons.iter().find(|b| b.0 == a))
             .map(|&(a, r)| (a.tip(), r.l + r.w() / 2));
         if let Some((msg, x)) = error
-            .map(|s| (s, self.bar.r - p.s(158)))
+            .map(|s| (s, self.bar.r - scale(self.dpi, 158)))
             .or(hint)
             .filter(|v| !v.0.is_empty())
         {
-            let a = self.notice(x, s(msg.chars().count() as i32 * 14 + 26));
-            if a.intersect(tile).valid() {
-                p.panel(a, 6, DARK, DARK);
-                p.label(a, msg, 13, WHITE, false, true);
-            }
+            let w = scale(
+                self.dpi,
+                msg.chars()
+                    .map(|c| if c.is_ascii() { 8 } else { 14 })
+                    .sum::<i32>()
+                    + 24,
+            );
+            draw(self.notice(x, w), Content::Notice(msg), None);
         }
     }
-}
-
-unsafe fn field(
-    p: &Paint,
-    r: Area,
-    action: Action,
-    t: &Toolbar,
-    tool: Tool,
-    style: Style,
-    on: bool,
-) {
-    let s = |n| p.s(n);
-    let y = r.t + r.h() / 2;
-    let selected;
-    let choice = if let Choice(i) = action {
-        Some(i)
-    } else {
-        None
-    };
-    let colors = action == Color || choice.is_some() && t.menu.is_some_and(|v| v.0 == Color);
-    let mut tick = r.r - s(14);
-    let mut ink = GREEN;
-    if colors {
-        let color = choice.map_or(style.color, |i| COLORS[i]);
-        tick = r.l + s(15);
-        selected = color == style.color;
-        if color != WHITE {
-            ink = WHITE;
-        }
-        ring(
-            p,
-            (tick, y),
-            s(9),
-            s(9),
-            if color == WHITE { EDGE } else { color },
-            color,
-        );
-    } else {
-        let size = choice.map_or(style.size, |i| tool.sizes()[i]);
-        selected = size == style.size;
-        let value = if tool == Text {
-            size.to_string()
-        } else {
-            format!("{size} px")
-        };
-        let x = r.l + s(16);
-        if tool == Mosaic {
-            let rad = s(size / 6 + 1);
-            ring(p, (x, y), rad, rad, INK, INK);
-        } else if tool != Text {
-            p.line(&[(x - s(9), y), (x + s(9), y)], INK, (size / 2).max(1));
-        }
-        p.label(
-            Area::at(
-                r.l + s(if tool == Text { 2 } else { 30 }),
-                r.t,
-                r.w() - s(if tool == Text { 20 } else { 49 }),
-                r.h(),
-            ),
-            &value,
-            13,
-            INK,
-            false,
-            true,
-        );
-    }
-    if choice.is_none() {
-        let x = r.r - s(11);
-        let h = s(2) * if on { -1 } else { 1 };
-        p.line(
-            &[(x - s(4), y - h), (x, y + h), (x + s(4), y - h)],
-            MUTED,
-            1,
-        );
-    } else if selected {
-        p.line(
-            &[
-                (tick - s(4), y),
-                (tick - s(1), y + s(3)),
-                (tick + s(5), y - s(3)),
-            ],
-            ink,
-            2,
-        );
-    }
-}
-/// 绘制椭圆或圆形色块，退出前恢复借用的画笔和画刷。
-unsafe fn ring(p: &Paint, (x, y): Pt, w: i32, h: i32, c: u32, bg: u32) {
-    let pen = CreatePen(PS_SOLID, p.s(2), color(c));
-    if pen.is_null() {
-        return;
-    }
-    let old = SelectObject(p.dc, pen);
-    let brush = SelectObject(p.dc, GetStockObject(DC_BRUSH));
-    SetDCBrushColor(p.dc, color(bg));
-    Ellipse(p.dc, x - w, y - h, x + w + 1, y + h + 1);
-    SelectObject(p.dc, brush);
-    SelectObject(p.dc, old);
-    DeleteObject(pen);
 }
 
 #[cfg(test)]
@@ -534,6 +335,8 @@ mod tests {
         for (screen, dpi) in [
             (Area::at(0, 500, 1920, 1080), 96),
             (Area::at(2200, 0, 2560, 1440), 144),
+            (Area::at(20, 70, 1366, 768), 120),
+            (Area::at(0, 0, 1280, 720), 192),
             (Area::at(0, 0, 1920, 1080), 192),
         ] {
             for position in [
@@ -541,6 +344,7 @@ mod tests {
                 Some((screen.r - 1, screen.t)),
                 Some((screen.l, screen.b - 1)),
                 Some((screen.l + 700, screen.t + 500)),
+                Some((screen.l + screen.w() / 2, screen.t + screen.h() / 2)),
             ] {
                 let mut bar = Toolbar {
                     position,
@@ -573,6 +377,26 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn property_panel_and_menus_use_design_dimensions() {
+        let r = Area::at(0, 0, 1920, 1080);
+        for (tool, width) in [(Pen, 174), (Text, 226), (Mosaic, 120)] {
+            let mut t = Toolbar::default();
+            let mut e = Editor::default();
+            e.active = Some(tool);
+            t.toggle(Size, &e);
+            let layout = Layout::new(r, 96, r, &t, &e);
+            let panel = layout.panel.unwrap();
+            assert_eq!((panel.w(), panel.h()), (width, 44));
+            let menu = layout.popup.unwrap();
+            assert_eq!(menu.h(), 10 + tool.sizes().len() as i32 * 32);
+            if tool != Mosaic {
+                t.toggle(Color, &e);
+                let menu = Layout::new(r, 96, r, &t, &e).popup.unwrap();
+                assert_eq!((menu.w(), menu.h()), (152, 84));
             }
         }
     }
