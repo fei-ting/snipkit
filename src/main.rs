@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod annotation;
 mod app;
 mod automation;
 mod capture;
@@ -7,6 +8,7 @@ mod selection;
 mod settings;
 mod settings_window;
 mod snap;
+mod toolbar;
 mod tray;
 mod ui;
 mod window_bounds;

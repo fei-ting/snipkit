@@ -5,6 +5,9 @@ use settings::Hotkey;
 use settings_window::{Action, Editor};
 use std::cell::RefCell;
 use tray::*;
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 
 const CLASS: &str = "SnipKit.Main.1";
 const CANCEL: u32 = WM_APP + 6;
@@ -52,6 +55,7 @@ impl App {
             if GetCapture() == w {
                 ReleaseCapture();
             }
+            WTSUnRegisterSessionNotification(w);
             DestroyWindow(w);
             if restore && !overlay.previous.is_null() {
                 SetForegroundWindow(overlay.previous);
@@ -62,7 +66,7 @@ impl App {
         if self.shot.is_some() || self.editor.as_ref().is_some_and(|(_, e)| e.recording) {
             return;
         }
-        let Some(session) = Overlay::start() else {
+        let Some(mut session) = Overlay::start() else {
             self.notify(NIM_MODIFY, "无法采集桌面，请重试。");
             return;
         };
@@ -79,6 +83,9 @@ impl App {
             self.notify(NIM_MODIFY, "无法显示截图窗口");
             return;
         }
+        // 只在截图会话期间接收当前登录会话的锁屏通知。
+        WTSRegisterSessionNotification(w, NOTIFY_FOR_THIS_SESSION);
+        session.sync_ime(w);
         self.shot = Some((w, session));
         ShowWindow(w, SW_SHOW);
         SetForegroundWindow(w);
@@ -242,10 +249,16 @@ impl App {
                     | WM_SYSKEYDOWN
                     | WM_CLOSE
                     | WM_CAPTURECHANGED
+                    | WM_CHAR
+                    | WM_TIMER
+                    | WM_IME_STARTCOMPOSITION
+                    | WM_IME_ENDCOMPOSITION
                     | WM_MOUSEWHEEL
                     | automation::READY => {
                         if session.event(hw, msg, k, l) {
                             self.close_shot(true)
+                        } else if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION) {
+                            return DefWindowProcW(hw, msg, k, l);
                         }
                     }
                     WM_SETCURSOR => return 1,
@@ -337,7 +350,14 @@ unsafe fn window(ex: u32, title: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
 unsafe extern "system" fn procedure(hw: HWND, msg: u32, k: usize, l: isize) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return 1,
-        WM_DISPLAYCHANGE | WM_KILLFOCUS | WM_CANCELMODE => {
+        // 输入法可临时取得焦点。只有切出应用、锁屏或显示布局失效才结束截图。
+        WM_ACTIVATEAPP if k == 0 => {
+            PostMessageW(hw, CANCEL, 0, 0);
+        }
+        WM_WTSSESSION_CHANGE if k as u32 == WTS_SESSION_LOCK => {
+            PostMessageW(hw, CANCEL, 0, 0);
+        }
+        WM_DISPLAYCHANGE => {
             PostMessageW(hw, CANCEL, 0, 0);
         }
         WM_DPICHANGED => {
@@ -362,6 +382,13 @@ unsafe extern "system" fn procedure(hw: HWND, msg: u32, k: usize, l: isize) -> L
         _ => {}
     }
     // Win32 创建和销毁窗口时会同步重入，嵌套消息不重复借用应用状态。
+    // 默认输入法处理可能同步发送 WM_CHAR，必须在释放 App 借用之后调用。
+    if matches!(
+        msg,
+        WM_IME_COMPOSITION | WM_IME_CHAR | WM_IME_SETCONTEXT | WM_IME_NOTIFY
+    ) {
+        return DefWindowProcW(hw, msg, k, l);
+    }
     APP.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
             if let Some(app) = slot.as_mut() {

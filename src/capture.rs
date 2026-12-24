@@ -16,6 +16,18 @@ pub(crate) struct Surface {
     /// DIB 首行的地址，有效期与位图相同。
     pixels: *const u32,
 }
+impl Surface {
+    /// 只读取冻结时已完成 GDI 同步的真实像素，间隙没有采样值。
+    pub(crate) fn pixel(&self, x: i32, y: i32) -> Option<u32> {
+        let a = self.area;
+        if !a.has(x, y) {
+            return None;
+        }
+        let i = (y - a.t) as usize * a.w() as usize + (x - a.l) as usize;
+        // 坐标在当前顶向下 32 位 DIB 内，借用期不超过位图寿命。
+        Some(unsafe { *self.pixels.add(i) })
+    }
+}
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
@@ -26,7 +38,7 @@ impl Drop for Surface {
     }
 }
 
-fn header(a: Area) -> BITMAPINFOHEADER {
+pub(crate) fn header(a: Area) -> BITMAPINFOHEADER {
     BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: a.w(),
@@ -128,7 +140,22 @@ fn buffer_size(a: Area) -> Option<usize> {
         .filter(|n| *n <= u32::MAX as usize)
 }
 
-unsafe fn crop(frames: &[Surface], a: Area) -> Option<Pending> {
+unsafe fn crop(
+    frames: &[Surface],
+    a: Area,
+    editor: Option<&annotation::Editor>,
+) -> Option<Pending> {
+    prepare(frames, a, |pixels| {
+        editor.is_none_or(|e| annotation::render::compose(e, frames, a, a, pixels).is_some())
+    })
+}
+
+/// 只有全部像素准备完成的内存块可以交给剪贴板。
+unsafe fn prepare(
+    frames: &[Surface],
+    a: Area,
+    compose: impl FnOnce(&mut [u32]) -> bool,
+) -> Option<Pending> {
     if !frames.iter().any(|s| a.intersect(s.area).valid()) {
         return None;
     }
@@ -143,6 +170,19 @@ unsafe fn crop(frames: &[Surface], a: Area) -> Option<Pending> {
     }
     base.write(header(a));
     let dst = base.add(1).cast::<u32>();
+    // 分配大小已由 buffer_size 检查。锁定期间独占头部之后的像素区。
+    let pixels = std::slice::from_raw_parts_mut(dst, a.w() as usize * a.h() as usize);
+    read_region(frames, a, pixels);
+    let ready = compose(pixels);
+    GlobalUnlock(block.0);
+    ready.then_some(block)
+}
+
+/// 从各屏冻结图填充目标块，间隙由调用方预先置黑。
+pub(crate) fn read_region(frames: &[Surface], a: Area, pixels: &mut [u32]) {
+    if !a.valid() || pixels.len() != a.w() as usize * a.h() as usize {
+        return;
+    }
     for frame in frames {
         let src = frame.area;
         let cut = a.intersect(src);
@@ -152,20 +192,49 @@ unsafe fn crop(frames: &[Surface], a: Area) -> Option<Pending> {
         for y in cut.t..cut.b {
             let i = (y - src.t) as usize * src.w() as usize + (cut.l - src.l) as usize;
             let j = (y - a.t) as usize * a.w() as usize + (cut.l - a.l) as usize;
-            std::ptr::copy_nonoverlapping(frame.pixels.add(i), dst.add(j), cut.w() as usize);
+            // 每一行的交集均在源 DIB 和已检查的独立输出切片内。
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    frame.pixels.add(i),
+                    pixels.as_mut_ptr().add(j),
+                    cut.w() as usize,
+                );
+            }
         }
     }
-    GlobalUnlock(block.0);
-    Some(block)
 }
 
 /// 确认时一次性移交 CF_DIB，重试时保留原选区。
-pub(crate) unsafe fn copy(owner: HWND, frames: &[Surface], a: Area) -> Result<(), &'static str> {
+pub(crate) unsafe fn copy(
+    owner: HWND,
+    frames: &[Surface],
+    a: Area,
+    editor: Option<&annotation::Editor>,
+) -> Result<(), &'static str> {
     const CF_DIB: u32 = 8;
-    let data = crop(frames, a).ok_or("无法创建图片，请调整选区后重试")?;
+    publish(
+        crop(frames, a, editor),
+        || OpenClipboard(owner) != 0,
+        || EmptyClipboard() != 0,
+        |h| !SetClipboardData(CF_DIB, h).is_null(),
+        || {
+            CloseClipboard();
+        },
+    )
+}
+
+/// 系统调用由调用方提供，便于在不访问交互桌面剪贴板的情况下验证故障和所有权转交。
+fn publish(
+    data: Option<Pending>,
+    mut open: impl FnMut() -> bool,
+    empty: impl FnOnce() -> bool,
+    write: impl FnOnce(HGLOBAL) -> bool,
+    close: impl FnOnce(),
+) -> Result<(), &'static str> {
+    let data = data.ok_or("无法创建或合成图片，请重试")?;
     let mut opened = false;
     for i in 0..=6 {
-        if OpenClipboard(owner) != 0 {
+        if open() {
             opened = true;
             break;
         }
@@ -176,15 +245,15 @@ pub(crate) unsafe fn copy(owner: HWND, frames: &[Surface], a: Area) -> Result<()
     if !opened {
         return Err("剪贴板正忙，请重试");
     }
-    let result = if EmptyClipboard() == 0 {
+    let result = if !empty() {
         Err("无法访问剪贴板，请重试")
-    } else if SetClipboardData(CF_DIB, data.0).is_null() {
+    } else if !write(data.0) {
         Err("写入失败，原内容可能已丢失，请重试")
     } else {
         std::mem::forget(data);
         Ok(())
     };
-    CloseClipboard();
+    close();
     result
 }
 
@@ -270,12 +339,12 @@ mod tests {
                     surface(dc, Area::at(3, 0, 2, 2), 2, 0).unwrap(),
                 ];
                 GdiFlush();
-                assert!(crop(&frames, Area::at(2, 0, 1, 2)).is_none());
+                assert!(crop(&frames, Area::at(2, 0, 1, 2), None).is_none());
                 let a = Area::at(1, 0, 3, 2);
                 if clipboard {
-                    copy(hwnd, &frames, a).unwrap();
+                    copy(hwnd, &frames, a, None).unwrap();
                 } else {
-                    let data = crop(&frames, a).unwrap();
+                    let data = crop(&frames, a, None).unwrap();
                     check_data(data.0);
                 }
                 drop(frames);
@@ -311,5 +380,253 @@ mod tests {
         assert_eq!(buffer_size(Area::at(0, 0, 1920, 1080)), Some(8294440));
         assert_eq!(buffer_size(Area::default()), None);
         assert_eq!(buffer_size(Area::at(0, 0, 80000, 80000)), None);
+    }
+}
+
+#[cfg(test)]
+mod annotated_tests {
+    use super::*;
+    use annotation::{render, Editor, Property, Pt, Tool};
+    /// 只用内存位图构建合成屏幕，绝不读取桌面。
+    fn screen(a: Area, paint: impl Fn(i32, i32) -> u32) -> Surface {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let bitmap = CreateBitmap(a.w(), a.h(), 1, 32, null());
+            let old = SelectObject(dc, bitmap);
+            assert!(!old.is_null());
+            let frame = surface(dc, a, 0, 0).unwrap();
+            GdiFlush();
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            let pixels = std::slice::from_raw_parts_mut(
+                frame.pixels.cast_mut(),
+                a.w() as usize * a.h() as usize,
+            );
+            for y in a.t..a.b {
+                for x in a.l..a.r {
+                    pixels[((y - a.t) * a.w() + x - a.l) as usize] = paint(x, y);
+                }
+            }
+            frame
+        }
+    }
+    fn draw(e: &mut Editor, t: Tool, r: Area, a: Pt, b: Pt, size: i32) {
+        e.selected = None;
+        e.active = Some(t);
+        e.change(Property::Size(size));
+        e.begin(a, (4, 4));
+        e.track(b, r);
+        e.finish(|_| true);
+    }
+    fn pixels(frames: &[Surface], r: Area, e: &Editor) -> Vec<u32> {
+        unsafe {
+            let data = crop(frames, r, Some(e)).unwrap();
+            let base = GlobalLock(data.0).cast::<BITMAPINFOHEADER>();
+            assert!(!base.is_null());
+            assert_eq!(((*base).biWidth, (*base).biHeight), (r.w(), -r.h()));
+            let v = std::slice::from_raw_parts(
+                base.add(1).cast::<u32>(),
+                r.w() as usize * r.h() as usize,
+            )
+            .to_vec();
+            GlobalUnlock(data.0);
+            v
+        }
+    }
+    #[test]
+    fn mosaic_uses_frozen_grid_and_recomputes_partial_blocks() {
+        let r = Area::at(0, 0, 32, 16);
+        let frames = [screen(r, |x, _| match x {
+            0..=9 => 0xff0000,
+            10..=15 => 0xff,
+            _ => 0xffffff,
+        })];
+        let mut e = Editor::default();
+        draw(&mut e, Tool::Mosaic, r, (8, 8), (8, 8), 48);
+        assert_eq!(pixels(&frames, r, &e)[7], 0x9f0060);
+        let cut = Area::at(10, 0, 22, 16);
+        let v = pixels(&frames, cut, &e);
+        assert_eq!(&v[..6], &[0xff; 6]);
+        assert_eq!(v[6], 0xffffff);
+        assert_eq!(frames[0].pixel(8, 8), Some(0xff0000));
+    }
+    #[test]
+    fn mosaic_cross_screen_gaps_round_half_up_and_preserve_foreground() {
+        let r = Area::at(0, 0, 64, 16);
+        let frames = [
+            screen(Area::at(0, 0, 4, 16), |_, _| 0xffffff),
+            screen(Area::at(12, 0, 4, 16), |_, _| 0),
+            screen(Area::at(32, 0, 32, 16), |x, _| {
+                if x % 16 < 8 {
+                    0xff0000
+                } else {
+                    0xff
+                }
+            }),
+        ];
+        let mut e = Editor::default();
+        draw(&mut e, Tool::Pen, r, (36, 8), (45, 8), 4);
+        draw(&mut e, Tool::Mosaic, r, (0, 8), (63, 8), 12);
+        draw(&mut e, Tool::Mosaic, r, (37, 8), (37, 8), 12);
+        let v = pixels(&frames, r, &e);
+        assert_eq!(v[8 * 64 + 1], 0x808080);
+        assert_eq!(v[8 * 64 + 13], 0x808080);
+        assert_eq!(v[8 * 64 + 22], 0);
+        assert_eq!(v[8 * 64 + 36], 0xff3b30);
+        assert_eq!(v[8 * 64 + 50], 0x800080);
+        assert_eq!(v[50], 0xff0000);
+        let mut preview = vec![0; 10 * 8];
+        let tile = Area::at(45, 4, 10, 8);
+        read_region(&frames, tile, &mut preview);
+        render::compose(&e, &frames, r, tile, &mut preview).unwrap();
+        for y in 0..8 {
+            let offset = (y + 4) * 64 + 45;
+            assert_eq!(&preview[y * 10..y * 10 + 10], &v[offset..offset + 10]);
+        }
+        e.dismiss();
+        e.adjust((37, 8), 2, None);
+        e.track((24, 8), r);
+        e.finish(|m| render::covered(m, r, &frames));
+        assert_eq!(e.current().unwrap().a, (37, 8));
+    }
+    #[test]
+    fn move_resamples_overlapping_strokes_then_delete_restores_background() {
+        let r = Area::at(0, 0, 32, 16);
+        let frames = [screen(r, |x, _| {
+            [0xff0000, 0xff, 0xffffff, 0][x as usize / 8]
+        })];
+        let mut e = Editor::default();
+        draw(&mut e, Tool::Mosaic, r, (6, 8), (10, 8), 12);
+        draw(&mut e, Tool::Mosaic, r, (8, 8), (8, 8), 12);
+        e.dismiss();
+        e.adjust((8, 8), 1, None);
+        e.track((24, 8), r);
+        e.finish(|m| render::covered(m, r, &frames));
+        let v = pixels(&frames, r, &e);
+        assert_eq!((v[264], v[280]), (0x800080, 0x808080));
+        e.delete();
+        assert_eq!(pixels(&frames, r, &e)[280], 0);
+        e.undo();
+        assert_eq!(pixels(&frames, r, &e), v);
+    }
+    #[test]
+    fn failed_composition_and_clipboard_errors_leave_editing_intact() {
+        let r = Area::at(0, 0, 64, 64);
+        let frames = [screen(r, |_, _| 0xffffff)];
+        let mut e = Editor::default();
+        draw(&mut e, Tool::Mosaic, r, (8, 8), (8, 8), 24);
+        e.start_text((20, 20), None);
+        e.insert("测试");
+        e.end_text(true);
+        let before = pixels(&frames, r, &e);
+        let failed = unsafe {
+            prepare(&frames, r, |v| {
+                render::compose(&e, &frames, r, r, v).unwrap();
+                false
+            })
+        };
+        assert_eq!(
+            publish(failed, || panic!(), || panic!(), |_| panic!(), || panic!()),
+            Err("无法创建或合成图片，请重试")
+        );
+        for editor in [None, Some(&e)] {
+            let data = || unsafe { crop(&frames, r, editor) };
+            let mut attempts = 0;
+            assert_eq!(
+                publish(
+                    data(),
+                    || {
+                        attempts += 1;
+                        false
+                    },
+                    || panic!(),
+                    |_| panic!(),
+                    || panic!()
+                ),
+                Err("剪贴板正忙，请重试")
+            );
+            assert_eq!(attempts, 7);
+            let mut closed = 0;
+            assert_eq!(
+                publish(data(), || true, || false, |_| panic!(), || closed += 1),
+                Err("无法访问剪贴板，请重试")
+            );
+            assert_eq!(
+                publish(data(), || true, || true, |_| false, || closed += 1),
+                Err("写入失败，原内容可能已丢失，请重试")
+            );
+            assert_eq!(closed, 2);
+            // 模拟剪贴板获得所有权。成功后再由接收方检查 DIB 并释放。
+            let mut received = None;
+            publish(
+                data(),
+                || true,
+                || true,
+                |h| {
+                    received = Some(Pending(h));
+                    true
+                },
+                || closed += 1,
+            )
+            .unwrap();
+            assert_eq!(closed, 3);
+            let dib = received.unwrap();
+            unsafe {
+                let base = GlobalLock(dib.0).cast::<BITMAPINFOHEADER>();
+                assert!(!base.is_null());
+                let image = std::slice::from_raw_parts(base.add(1).cast::<u32>(), 64 * 64);
+                if editor.is_some() {
+                    assert_eq!(image, before);
+                } else {
+                    assert!(image.iter().all(|&c| c == 0xffffff));
+                }
+                GlobalUnlock(dib.0);
+            }
+        }
+        assert_eq!(pixels(&frames, r, &e), before);
+        assert!(e.selected.is_some() && e.can_undo());
+        e.undo();
+        assert_ne!(pixels(&frames, r, &e), before);
+    }
+    /// 不计入剪贴板等待；预热后只测向已有像素区合成，测试不接触交互桌面。
+    #[test]
+    #[ignore = "仅用于 Release 合成耗时与资源采样，单独运行"]
+    fn annotated_release_sample() {
+        let r = Area::at(0, 0, 1920, 1080);
+        let frames = [screen(r, |x, y| (x ^ y) as u32 * 1024)];
+        let mut e = Editor::default();
+        for (t, a, b, w) in [
+            (Tool::Rectangle, (40, 40), (900, 680), 6),
+            (Tool::Oval, (80, 80), (780, 510), 6),
+            (Tool::Arrow, (1250, 430), (680, 270), 8),
+            (Tool::Pen, (300, 720), (1300, 720), 4),
+            (Tool::Mosaic, (330, 840), (1330, 840), 24),
+        ] {
+            draw(&mut e, t, r, a, b, w);
+        }
+        e.start_text((950, 130), None);
+        e.insert("截图标注测试\n第二行文字");
+        e.end_text(true);
+        let mut v = vec![0; 1920 * 1080];
+        let mut times = vec![];
+        let counts = || unsafe {
+            let mut handles = 0;
+            assert_ne!(GetProcessHandleCount(GetCurrentProcess(), &mut handles), 0);
+            (GetGuiResources(GetCurrentProcess(), 0), handles)
+        };
+        for i in 0..55 {
+            read_region(&frames, r, &mut v);
+            let start = std::time::Instant::now();
+            render::compose(&e, &frames, r, r, &mut v).unwrap();
+            if i >= 5 {
+                times.push(start.elapsed());
+            }
+            if i == 4 || i == 54 {
+                println!("第 {} 次合成后 (GDI 对象, 句柄) = {:?}", i + 1, counts());
+            }
+        }
+        times.sort_unstable();
+        println!("1920 × 1080，六个对象，50 次合成 P95 = {:?}", times[47]);
     }
 }

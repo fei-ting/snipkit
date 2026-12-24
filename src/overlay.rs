@@ -1,8 +1,17 @@
 //! 在单一虚拟桌面窗口上显示各屏快照，拖动跨越不同缩放率的屏幕时仍保持物理坐标连续。
 use super::*;
+use annotation::{
+    render, text, Editor, Property, Pt,
+    Tool::{Arrow, Text},
+    COLORS,
+};
 use selection::{Area, Mode};
 use snap::{Levels, Selection};
+use toolbar::{Action, Action::*, Layout, Toolbar};
 use ui::*;
+use windows_sys::Win32::UI::Input::Ime::{ImmAssociateContextEx, IACE_DEFAULT};
+
+const TOOLTIP: usize = 101;
 
 // 32 位色深下每个会话复用 2 MiB，避免大选区拖动时逐帧申请整屏位图。
 const TILE_W: i32 = 1024;
@@ -145,6 +154,15 @@ pub(crate) struct Overlay {
     levels: Levels,
     inspector: automation::Inspector,
     selection: Selection,
+    editor: Editor,
+    toolbar: Toolbar,
+    scratch: std::cell::RefCell<Vec<u32>>,
+    // 工具光标用物理像素绘制，直径 0 表示精细十字。
+    brush: Option<(Pt, i32)>,
+    ime_enabled: bool,
+    composing: bool,
+    surrogate: Option<u16>,
+    last_range: Option<Area>,
     /// 只有已经画到屏幕的预览才能通过单击锁定。
     painted: Option<Area>,
     /// 写入失败时展示的操作提示。
@@ -169,73 +187,147 @@ impl Overlay {
         if GetCursorPos(&mut pt) != 0 && bounds.has(pt.x, pt.y) {
             levels.hover(&regions.roots, (pt.x - bounds.l, pt.y - bounds.t));
         }
-        Some(Self {
+        Some(Self::new(bounds, frames, previous, regions, levels))
+    }
+
+    fn new(
+        bounds: Area,
+        frames: Vec<capture::Surface>,
+        previous: HWND,
+        regions: window_bounds::Snapshot,
+        levels: Levels,
+    ) -> Self {
+        Self {
             bounds,
             frames,
             buffer: None,
             previous,
             regions,
             selection: Selection::Hover(levels.current()),
+            editor: Editor::default(),
+            toolbar: Toolbar::default(),
+            scratch: Default::default(),
+            brush: None,
+            ime_enabled: true,
+            composing: false,
+            surrogate: None,
+            last_range: None,
             levels,
             inspector: automation::Inspector::default(),
             painted: None,
             error: None,
-        })
+        }
     }
     fn limits(&self) -> Area {
         Area::at(0, 0, self.bounds.w(), self.bounds.h())
     }
-    unsafe fn layout(&self, a: Area) -> (Area, Area, i32) {
-        let p = POINT {
-            x: self.bounds.l + a.r - 1,
-            y: self.bounds.t + a.b - 1,
-        };
-        let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(m, &mut info);
-        let r = info.rcMonitor;
-        let screen = Area {
-            l: r.left,
-            t: r.top,
-            r: r.right,
-            b: r.bottom,
+    fn monitor(&self, (x, y): Pt) -> (Area, i32) {
+        unsafe {
+            let m = MonitorFromPoint(
+                POINT {
+                    x: x + self.bounds.l,
+                    y: y + self.bounds.t,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut dx = 96;
+            let mut dy = 96;
+            GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            if GetMonitorInfoW(m, &mut info) == 0 {
+                return (self.limits(), 96);
+            }
+            let r = info.rcMonitor;
+            (
+                Area {
+                    l: r.left,
+                    t: r.top,
+                    r: r.right,
+                    b: r.bottom,
+                }
+                .shift(-self.bounds.l, -self.bounds.t),
+                dx as i32,
+            )
         }
-        .shift(-self.bounds.l, -self.bounds.t);
-        let (mut dx, mut dy) = (96, 96);
-        GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = |n| scale(dx as i32, n);
-        let (w, h, pad) = (s(179), s(46), s(14));
-        let x = (a.r - w).clamp(screen.l, (screen.r - w).max(screen.l));
-        let y = if a.b + pad + h <= screen.b {
-            a.b + pad
-        } else if a.t - pad - h >= screen.t {
-            a.t - pad - h
-        } else {
-            (screen.b - pad - h).max(screen.t)
-        };
-        let label_screen = self
-            .frames
-            .iter()
-            .find(|f| f.area.has(a.l, a.t))
-            .map(|f| f.area)
-            .unwrap_or(screen);
+    }
+    fn layout(&self, a: Area) -> Layout {
+        let (screen, dpi) = self.monitor(self.toolbar.position.unwrap_or((a.r - 1, a.b - 1)));
+        Layout::new(screen, dpi, a, &self.toolbar, &self.editor)
+    }
+    fn label(&self, a: Area) -> (Area, i32) {
+        let (screen, dpi) = self.monitor((a.l, a.t));
+        let s = |n| scale(dpi, n);
         let tw = s(165);
-        let tx =
-            a.l.clamp(label_screen.l, (label_screen.r - tw).max(label_screen.l));
-        let ty = if a.t >= label_screen.t + s(40) {
+        let x = a.l.clamp(screen.l, (screen.r - tw).max(screen.l));
+        let y = if a.t >= screen.t + s(40) {
             a.t - s(40)
         } else {
-            (a.t + s(12)).min(label_screen.b - s(30))
+            (a.t + s(12)).min(screen.b - s(30))
         };
-        (Area::at(x, y, w, h), Area::at(tx, ty, tw, s(29)), dx as i32)
+        (Area::at(x, y, tw, s(29)), dpi)
+    }
+
+    /// 临时像素缓冲只在首次标注后分配；直接回退路径同样按块处理，避免整屏临时图。
+    unsafe fn preview(&self, dc: HDC, area: Area, tile: Area) -> bool {
+        let r = area.intersect(tile);
+        if !r.valid() || (!self.editor.locked() && self.editor.draft.is_none()) {
+            return true;
+        }
+        let mut pixels = self.scratch.borrow_mut();
+        for y in (r.t..r.b).step_by(TILE_H as usize) {
+            for x in (r.l..r.r).step_by(TILE_W as usize) {
+                let part = Area::at(x, y, TILE_W, TILE_H).intersect(r);
+                if !self
+                    .editor
+                    .visible()
+                    .any(|m| m.bounds(area).intersect(part).valid())
+                {
+                    continue;
+                }
+                let n = part.w() as usize * part.h() as usize;
+                let extra = n.saturating_sub(pixels.len());
+                if pixels.try_reserve(extra).is_err() {
+                    return false;
+                }
+                pixels.resize(n, 0);
+                capture::read_region(&self.frames, part, &mut pixels);
+                if render::compose(&self.editor, &self.frames, area, part, &mut pixels).is_none() {
+                    return false;
+                }
+                let info = BITMAPINFO {
+                    bmiHeader: capture::header(part),
+                    ..Default::default()
+                };
+                let rows = StretchDIBits(
+                    dc,
+                    x,
+                    y,
+                    part.w(),
+                    part.h(),
+                    0,
+                    0,
+                    part.w(),
+                    part.h(),
+                    pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                if rows == 0 || rows == -1 {
+                    return false;
+                }
+            }
+        }
+        true
     }
     /// 无法呈现冻结画面时结束会话，避免用户在过期的选区上确认。
     unsafe fn paint(&mut self, hw: HWND) -> bool {
         let area = self.selection.display();
-        let (bar, label, dpi) = self.layout(area);
+        let (label, dpi) = self.label(area);
+        let layout = self.layout(area);
         let mut p = Paint::begin(hw, dpi);
         let screen = p.dc;
         let mut clip = RECT::default();
@@ -261,11 +353,11 @@ impl Overlay {
                 continue;
             }
             if !paint_region(screen, self.buffer.as_ref(), r, |dc, tile| {
-                if !draw_frame(dc, f.dc, f.area, tile, area) {
+                if !draw_frame(dc, f.dc, f.area, tile, area) || !self.preview(dc, area, tile) {
                     return false;
                 }
                 p.dc = dc;
-                self.draw_controls(&p, bar, label, tile);
+                self.draw_controls(&mut p, &layout, label, tile);
                 p.dc = screen;
                 true
             }) {
@@ -290,7 +382,7 @@ impl Overlay {
         self.inspector.request(hw as usize, self.bounds, hit);
     }
 
-    unsafe fn draw_controls(&self, p: &Paint, bar: Area, label: Area, tile: Area) {
+    unsafe fn draw_controls(&self, p: &mut Paint, layout: &Layout, label: Area, tile: Area) {
         let a = self.selection.display();
         let s = |n| p.s(n);
         let dc = p.dc;
@@ -325,41 +417,87 @@ impl Overlay {
         if self.selection.selected().is_none() {
             return;
         }
-        for (x, y, dx, dy) in a.handles() {
-            if (dx == 0 || dy == 0) && (a.w() <= s(24) || a.h() <= s(24)) {
-                continue;
-            }
-            p.panel(Area::at(x - s(4), y - s(4), s(8), s(8)), 1, WHITE, TEAL);
-        }
-        if bar.intersect(tile).valid() {
-            p.panel(bar, 10, DARK, DARK);
-            let b = |x, y, w, h| Area::at(bar.l + s(x), bar.t + s(y), s(w), s(h));
-            p.panel(b(85, 6, 88, 34), 6, MINT, MINT);
-            let pt = |x, y| (bar.l + s(x), bar.t + s(y));
-            p.line(&[pt(19, 18), pt(29, 28)], WHITE, 2);
-            p.line(&[pt(19, 28), pt(29, 18)], WHITE, 2);
-            p.line(&[pt(101, 23), pt(106, 28), pt(115, 18)], 0x093e39, 2);
-            p.label(b(39, 0, 44, 46), "取消", 14, WHITE, false, false);
-            p.label(b(123, 0, 44, 46), "复制", 14, 0x093e39, true, false);
-        }
-        if let Some(msg) = self.error {
-            let e = Area::at(
-                (bar.r - s(310)).max(0),
-                (bar.t - s(40)).max(0),
-                s(310),
-                s(34),
-            );
-            if e.intersect(tile).valid() {
-                p.panel(e, 5, DARK, DARK);
-                p.label(e, msg, 14, WHITE, false, true);
+        if !self.editor.locked() && self.editor.active.is_none() && !self.editor.typing() {
+            for (x, y, dx, dy) in a.handles() {
+                if (dx == 0 || dy == 0) && (a.w() <= s(24) || a.h() <= s(24)) {
+                    continue;
+                }
+                p.panel(Area::at(x - s(4), y - s(4), s(8), s(8)), 1, WHITE, TEAL);
             }
         }
+        if let Some(m) = self
+            .editor
+            .current()
+            .filter(|_| self.editor.selected.is_some() || self.editor.typing())
+        {
+            let handles = m.handles();
+            if m.tool != Arrow {
+                let b = m.bounds(a).intersect(a);
+                let pen = CreatePen(PS_DASH, 1, color(MINT));
+                if !pen.is_null() {
+                    let old = SelectObject(dc, pen);
+                    let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    Rectangle(dc, b.l, b.t, b.r, b.b);
+                    SelectObject(dc, brush);
+                    SelectObject(dc, old);
+                    DeleteObject(pen);
+                }
+            }
+            for (x, y) in handles {
+                let n = scale(self.monitor((x, y)).1, 6);
+                p.fill(Area::at(x - n / 2, y - n / 2, n, n), MINT);
+            }
+            if let Some(l) = self.text_layout(a) {
+                p.fill(
+                    Area::at(l.caret.0, l.caret.1, 2, l.height).intersect(a),
+                    m.style.color,
+                );
+            }
+        }
+        if let Some(((x, y), 0)) = self.brush {
+            for (d, c) in [(1, 0), (0, WHITE)] {
+                p.fill(Area::at(x - 8 - d, y - d, 17 + 2 * d, 1 + 2 * d), c);
+                p.fill(Area::at(x - d, y - 8 - d, 1 + 2 * d, 17 + 2 * d), c);
+            }
+        } else if let Some(((x, y), n)) = self.brush {
+            let pen = SelectObject(dc, GetStockObject(DC_PEN));
+            let brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            for (i, c) in [(1, 0), (0, WHITE)] {
+                SetDCPenColor(dc, color(c));
+                let radius = n / 2 + i;
+                Ellipse(dc, x - radius, y - radius, x + radius, y + radius);
+            }
+            SelectObject(dc, brush);
+            SelectObject(dc, pen);
+        }
+        let dpi = p.dpi;
+        p.dpi = layout.dpi;
+        layout.draw(p, &self.toolbar, &self.editor, self.error, tile);
+        p.dpi = dpi;
+    }
+    fn text_layout(&self, a: Area) -> Option<text::Layout> {
+        let d = self
+            .editor
+            .draft
+            .as_ref()
+            .filter(|_| self.editor.typing())?;
+        text::layout(&d.mark, a, Some(d.caret))
     }
     unsafe fn confirm(&mut self, hw: HWND) -> bool {
         let Some(area) = self.selection.selected() else {
             return false;
         };
-        match capture::copy(hw, &self.frames, area) {
+        if self.editor.dragging() || self.toolbar.drag.is_some() {
+            return false;
+        }
+        self.editor.end_text(true);
+        self.sync_ime(hw);
+        match capture::copy(
+            hw,
+            &self.frames,
+            area,
+            self.editor.locked().then_some(&self.editor),
+        ) {
             Ok(()) => true,
             Err(msg) => {
                 self.error = Some(msg);
@@ -381,7 +519,7 @@ impl Overlay {
         }
         for area in [old, new] {
             if area.valid() {
-                let (_, label, dpi) = self.layout(area);
+                let (label, dpi) = self.label(area);
                 InvalidateRect(hw, &rect(label), 0);
                 let pad = scale(dpi, 12);
                 let dirty = Area {
@@ -425,58 +563,328 @@ impl Overlay {
         ))
     }
 
-    unsafe fn pointer(&mut self, hw: HWND, msg: u32, (x, y): (i32, i32)) -> bool {
-        let previous = self.selection;
-        if previous.active() {
-            let release = msg == WM_LBUTTONUP;
-            self.selection.track((x, y), self.limits(), release);
-            // 先结束手势，再释放捕获，避免同步 WM_CAPTURECHANGED 误撤销选区。
-            if release && GetCapture() == hw {
-                ReleaseCapture();
+    /// 仅在原位文字编辑时关联输入法，避免未编辑时的按键唤起候选窗。hw 属于当前 UI 线程。
+    pub(crate) unsafe fn sync_ime(&mut self, hw: HWND) {
+        let enable = self.editor.typing();
+        if enable != self.ime_enabled {
+            if ImmAssociateContextEx(hw, null_mut(), if enable { IACE_DEFAULT } else { 0 }) != 0 {
+                self.ime_enabled = enable;
             }
-        } else if msg != WM_LBUTTONUP {
-            let (toolbar, mode) = if let Some(area) = previous.selected() {
-                let (bar, _, dpi) = self.layout(area);
-                let toolbar = bar.has(x, y).then_some(x < bar.l + scale(dpi, 85));
-                (toolbar, area.hit(x, y, scale(dpi, 8)))
-            } else {
-                (None, Mode::New)
-            };
-            if msg == WM_MOUSEMOVE {
-                let cursor = if toolbar.is_some() {
-                    IDC_HAND
-                } else {
-                    match mode {
-                        Mode::New => IDC_CROSS,
-                        Mode::Move => IDC_SIZEALL,
-                        Mode::Edge(0, _) => IDC_SIZENS,
-                        Mode::Edge(_, 0) => IDC_SIZEWE,
-                        Mode::Edge(i, j) if i == j => IDC_SIZENWSE,
-                        _ => IDC_SIZENESW,
+            self.composing = false;
+            self.surrogate = None;
+        }
+    }
+    unsafe fn refresh(&mut self, hw: HWND) {
+        self.sync_ime(hw);
+        if let Some(l) = self.text_layout(self.selection.display()) {
+            text::position_ime(hw, &l);
+        }
+        InvalidateRect(hw, null(), 0);
+    }
+    unsafe fn damage(hw: HWND, a: Area) {
+        InvalidateRect(
+            hw,
+            &rect(Area::at(a.l - 18, a.t - 18, a.w() + 36, a.h() + 36)),
+            0,
+        );
+    }
+    unsafe fn hover(&mut self, hw: HWND, action: Option<Action>) {
+        if self.toolbar.hover == action {
+            return;
+        }
+        KillTimer(hw, TOOLTIP);
+        self.toolbar.hover = action;
+        self.toolbar.tooltip = false;
+        if action.is_some() {
+            SetTimer(hw, TOOLTIP, 500, None);
+        }
+        InvalidateRect(hw, null(), 0);
+    }
+    unsafe fn apply(&mut self, hw: HWND, action: Action, layout: &Layout, p: Pt) -> bool {
+        let old = self.toolbar.menu.take();
+        self.toolbar.tooltip = false;
+        self.error = None;
+        if action.enabled(&self.editor) {
+            match action {
+                Cancel => return true,
+                Copy => return self.confirm(hw),
+                Grip => {
+                    SetCapture(hw);
+                    if GetCapture() == hw {
+                        self.toolbar.drag = Some((
+                            p.0 - layout.bar.l - scale(layout.dpi, 16),
+                            p.1 - layout.bar.t - scale(layout.dpi, 26),
+                        ));
                     }
-                };
-                SetCursor(LoadCursorW(null_mut(), cursor));
+                }
+                Pick(t) => {
+                    let same = self.editor.active == Some(t);
+                    self.editor.end_text(true);
+                    self.editor.selected = None;
+                    self.editor.active = (!same).then_some(t);
+                }
+                Undo => self.editor.undo(),
+                Clear => {
+                    self.editor.end_text(false);
+                    self.editor.clear();
+                }
+                Color | Size => {
+                    if old.is_none_or(|v| v.0 != action) {
+                        self.toolbar.toggle(action, &self.editor);
+                    }
+                }
+                Bold => {
+                    if let Some((_, s)) = self.editor.panel() {
+                        self.editor.change(Property::Bold(!s.bold));
+                    }
+                }
+                Choice(i) => {
+                    if let (Some((menu, _)), Some((tool, _))) = (old, self.editor.panel()) {
+                        let property = if menu == Color {
+                            COLORS.get(i).copied().map(Property::Color)
+                        } else {
+                            tool.sizes().get(i).copied().map(Property::Size)
+                        };
+                        if let Some(value) = property {
+                            self.editor.change(value);
+                        }
+                    }
+                }
+                Background => {}
+            }
+        }
+        self.refresh(hw);
+        false
+    }
+
+    unsafe fn cursor(
+        &mut self,
+        hw: HWND,
+        p: Pt,
+        mode: Mode,
+        action: Option<Action>,
+        hit: Option<(usize, Option<usize>)>,
+    ) {
+        let a = self.selection.display();
+        let inside = a.has(p.0, p.1);
+        let mut brush = None;
+        let cursor = if self.toolbar.drag.is_some() || action == Some(Grip) {
+            IDC_SIZEALL
+        } else if let Some(button) = action {
+            if button.enabled(&self.editor) {
+                IDC_HAND
             } else {
-                // 整窗锁定后工具栏可能出现在第一击下方，双击仍按选区确认。
-                if msg == WM_LBUTTONDBLCLK && previous.selected().is_some_and(|a| a.has(x, y)) {
+                IDC_ARROW
+            }
+        } else if self.toolbar.menu.is_some() {
+            IDC_ARROW
+        } else if self.editor.typing() {
+            IDC_IBEAM
+        } else if let Some(t) = self.editor.active {
+            if !inside {
+                IDC_ARROW
+            } else if t == Text {
+                IDC_IBEAM
+            } else if t.continuous() {
+                if let Some((_, style)) = self.editor.panel() {
+                    brush = Some((p, style.size));
+                }
+                null()
+            } else {
+                brush = Some((p, 0));
+                null()
+            }
+        } else if let Some((i, h)) = hit {
+            match h {
+                None => IDC_SIZEALL,
+                Some(_) if self.editor.tool_at(i) == Arrow => IDC_CROSS,
+                Some(0 | 2) => IDC_SIZENWSE,
+                Some(1 | 3) => IDC_SIZENESW,
+                Some(4 | 6) => IDC_SIZENS,
+                _ => IDC_SIZEWE,
+            }
+        } else if self.editor.locked() {
+            IDC_ARROW
+        } else {
+            match mode {
+                Mode::New => IDC_CROSS,
+                Mode::Move => IDC_SIZEALL,
+                Mode::Edge(0, _) => IDC_SIZENS,
+                Mode::Edge(_, 0) => IDC_SIZEWE,
+                Mode::Edge(i, j) if i == j => IDC_SIZENWSE,
+                _ => IDC_SIZENESW,
+            }
+        };
+        if brush != self.brush {
+            for ((x, y), n) in [self.brush, brush].into_iter().flatten() {
+                Self::damage(hw, Area::at(x - n / 2, y - n / 2, n, n));
+            }
+            self.brush = brush;
+        }
+        SetCursor(if cursor.is_null() {
+            null_mut()
+        } else {
+            LoadCursorW(null_mut(), cursor)
+        });
+    }
+
+    unsafe fn pointer(&mut self, hw: HWND, msg: u32, p: Pt) -> bool {
+        let (x, y) = p;
+        let previous = self.selection;
+        let release = msg == WM_LBUTTONUP;
+        let moving = msg == WM_MOUSEMOVE;
+        let double = msg == WM_LBUTTONDBLCLK;
+        if previous.active() {
+            self.selection.track(p, self.limits(), release);
+            if release {
+                // 在选区外单击而没有拖出有效范围时也会失去原范围，不能再恢复旧对象。
+                let range = self.selection.selected();
+                if self.last_range != range {
+                    self.editor.range_changed();
+                    self.last_range = range;
+                }
+                if GetCapture() == hw {
+                    ReleaseCapture();
+                }
+            }
+        } else if let Some(offset) = self.toolbar.drag {
+            if moving || release {
+                self.toolbar.position = Some((x - offset.0, y - offset.1));
+                if release {
+                    self.toolbar.drag = None;
+                    if GetCapture() == hw {
+                        ReleaseCapture();
+                    }
+                }
+                InvalidateRect(hw, null(), 0);
+            }
+            return false;
+        } else if self.editor.dragging() {
+            let a = previous.display();
+            if let Some(m) = self.editor.current() {
+                Self::damage(hw, m.bounds(a));
+            }
+            // 虚拟桌面的末列和末行无法继续向外拖，允许外框贴到排除边界。
+            let mut point = p;
+            if matches!(
+                self.editor.active,
+                Some(annotation::Tool::Rectangle | annotation::Tool::Oval)
+            ) {
+                if x == self.bounds.w() - 1 {
+                    point.0 += 1;
+                }
+                if y == self.bounds.h() - 1 {
+                    point.1 += 1;
+                }
+            }
+            self.editor.track(point, a);
+            if let Some(m) = self.editor.current() {
+                Self::damage(hw, m.bounds(a));
+            }
+            if self.editor.active.is_some() {
+                self.cursor(hw, p, Mode::New, None, None);
+            }
+            if release {
+                self.editor.finish(|m| render::covered(m, a, &self.frames));
+                if GetCapture() == hw {
+                    ReleaseCapture();
+                }
+                self.refresh(hw);
+            }
+            return false;
+        } else if !release {
+            let mut mode = Mode::New;
+            if let Some(a) = previous.selected() {
+                let layout = self.layout(a);
+                let action = layout.hit(p);
+                let hit = self.editor.hit(p, a, |q| scale(self.monitor(q).1, 10));
+                let dpi = self.monitor(p).1;
+                mode = a.hit(x, y, scale(dpi, 8));
+                if moving {
+                    self.hover(hw, action);
+                    if let (Some((_, i)), Some(Choice(n))) = (&mut self.toolbar.menu, action) {
+                        *i = n;
+                    }
+                    self.cursor(hw, p, mode, action, hit);
+                    return false;
+                }
+                if let Some(button) = action {
+                    self.brush = None;
+                    return self.apply(hw, button, &layout, p);
+                }
+                if self.toolbar.menu.take().is_some() {
+                    self.refresh(hw);
+                    return false;
+                }
+                self.error = None;
+                if self.editor.typing() {
+                    let caret = self.editor.current().and_then(|m| text::caret_at(m, a, p));
+                    if let (Some(d), Some(offset)) = (&mut self.editor.draft, caret) {
+                        d.caret = offset;
+                    } else {
+                        self.editor.end_text(true);
+                    }
+                    self.refresh(hw);
+                    return false;
+                }
+                if !a.has(x, y) && (self.editor.active.is_some() || self.editor.locked()) {
+                    self.editor.dismiss();
+                    self.refresh(hw);
+                    return false;
+                }
+                if self.editor.active == Some(Text) {
+                    self.editor.start_text(p, None);
+                    self.refresh(hw);
+                    return false;
+                }
+                if self.editor.active.is_some() || hit.is_some() {
+                    if let Some((i, _)) =
+                        hit.filter(|(i, _)| double && self.editor.tool_at(*i) == Text)
+                    {
+                        self.editor.start_text(p, Some(i));
+                    } else {
+                        SetCapture(hw);
+                        if GetCapture() != hw {
+                            return false;
+                        }
+                        if let Some((i, id)) = hit {
+                            self.editor.adjust(p, i, id);
+                        } else {
+                            let tol = (
+                                GetSystemMetricsForDpi(SM_CXDRAG, dpi as u32).max(0),
+                                GetSystemMetricsForDpi(SM_CYDRAG, dpi as u32).max(0),
+                            );
+                            self.editor.begin(p, tol);
+                        }
+                    }
+                    self.refresh(hw);
+                    return false;
+                }
+                if double && a.has(x, y) {
                     return self.confirm(hw);
                 }
-                if let Some(cancel) = toolbar {
-                    return cancel || self.confirm(hw);
+                if self.editor.locked() {
+                    self.editor.selected = None;
+                    self.refresh(hw);
+                    return false;
                 }
+            }
+            if moving {
+                self.cursor(hw, p, mode, None, None);
+            } else {
                 SetCapture(hw);
                 if GetCapture() != hw {
                     return false;
                 }
-                let tolerance = self.tolerance((x, y));
+                let tolerance = self.tolerance(p);
                 self.error = None;
-                self.selection.press((x, y), mode, tolerance);
+                self.selection.press(p, mode, tolerance);
                 self.inspector.request(hw as usize, self.bounds, None);
                 self.levels = Levels::default();
             }
         }
         if matches!(self.selection, Selection::Hover(_)) {
-            self.levels.hover(&self.regions.roots, (x, y));
+            self.levels.hover(&self.regions.roots, p);
             self.selection = Selection::Hover(self.levels.current());
             self.inspect(hw);
         }
@@ -484,6 +892,96 @@ impl Overlay {
         false
     }
 
+    unsafe fn cancel(&mut self, hw: HWND) -> bool {
+        if self.toolbar.menu.take().is_none()
+            && self.toolbar.drag.take().is_none()
+            && !self.editor.dismiss()
+        {
+            return true;
+        }
+        if GetCapture() == hw {
+            ReleaseCapture();
+        }
+        self.brush = None;
+        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+        self.refresh(hw);
+        false
+    }
+
+    unsafe fn key(&mut self, hw: HWND, key: u16) -> bool {
+        if self.composing && self.editor.typing() {
+            return false;
+        }
+        if key == VK_ESCAPE {
+            return self.cancel(hw);
+        }
+        if self.selection.selected().is_none() {
+            return false;
+        }
+        if let Some((menu, i)) = self.toolbar.menu {
+            if key == VK_RETURN {
+                return self.apply(
+                    hw,
+                    Choice(i),
+                    &self.layout(self.selection.display()),
+                    (0, 0),
+                );
+            }
+            let count = if menu == Color {
+                8
+            } else {
+                self.editor.panel().map_or(1, |v| v.0.sizes().len())
+            };
+            let step = match key {
+                VK_UP if menu == Color => -4,
+                VK_DOWN if menu == Color => 4,
+                VK_LEFT | VK_UP => -1,
+                VK_RIGHT | VK_DOWN => 1,
+                _ => return false,
+            };
+            self.toolbar.menu = Some((menu, (i as i32 + step).rem_euclid(count as i32) as usize));
+        } else if self.editor.dragging() || self.selection.active() || self.toolbar.drag.is_some() {
+            return false;
+        } else if self.editor.typing() {
+            match key {
+                VK_RETURN if GetKeyState(VK_SHIFT as i32) < 0 => self.editor.insert("\n"),
+                VK_RETURN => self.editor.end_text(true),
+                VK_BACK | VK_LEFT | VK_RIGHT => {
+                    self.editor.navigate(key == VK_RIGHT, key == VK_BACK)
+                }
+                VK_V if GetKeyState(VK_CONTROL as i32) < 0 => {
+                    if let Some(s) = text::paste(hw) {
+                        self.editor.insert(&s);
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            match key {
+                VK_RETURN => return self.confirm(hw),
+                VK_DELETE => self.editor.delete(),
+                VK_Z if GetKeyState(VK_CONTROL as i32) < 0 => self.editor.undo(),
+                _ => return false,
+            }
+        }
+        self.refresh(hw);
+        false
+    }
+    unsafe fn character(&mut self, hw: HWND, unit: u16) {
+        if !self.editor.typing() || self.toolbar.menu.is_some() || unit < 32 || unit == 127 {
+            return;
+        }
+        if (0xd800..=0xdbff).contains(&unit) {
+            self.surrogate = Some(unit);
+            return;
+        }
+        let pair = [self.surrogate.take().unwrap_or(0), unit];
+        let first = usize::from(pair[0] == 0);
+        if let Ok(s) = String::from_utf16(&pair[first..]) {
+            self.editor.insert(&s);
+            self.refresh(hw);
+        }
+    }
     /// 返回是否关闭本次截图，取消路径不会接触剪贴板。
     pub(crate) unsafe fn event(&mut self, hw: HWND, msg: u32, key: usize, l: isize) -> bool {
         match msg {
@@ -509,14 +1007,22 @@ impl Overlay {
                 self.inspect(hw);
                 self.redraw(hw, previous);
             }
-            WM_RBUTTONDOWN | WM_CLOSE | WM_DISPLAYCHANGE => return true,
-            WM_KEYDOWN | WM_SYSKEYDOWN => {
-                if key == VK_ESCAPE as usize {
-                    return true;
-                }
-                if key == VK_RETURN as usize {
-                    return self.confirm(hw);
-                }
+            WM_RBUTTONDOWN => return self.cancel(hw),
+            WM_CLOSE | WM_DISPLAYCHANGE => return true,
+            WM_TIMER if key == TOOLTIP => {
+                KillTimer(hw, TOOLTIP);
+                self.toolbar.tooltip = self.toolbar.hover.is_some()
+                    && !self.editor.dragging()
+                    && self.toolbar.drag.is_none();
+                InvalidateRect(hw, null(), 0);
+            }
+            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+                self.composing = self.editor.typing() && msg == WM_IME_STARTCOMPOSITION
+            }
+            WM_CHAR => self.character(hw, key as u16),
+            WM_KEYDOWN | WM_SYSKEYDOWN => return self.key(hw, key as u16),
+            WM_CAPTURECHANGED if self.editor.dragging() || self.toolbar.drag.is_some() => {
+                self.cancel(hw);
             }
             WM_CAPTURECHANGED if self.selection.active() => {
                 self.selection.cancel_gesture();
@@ -627,6 +1133,134 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use crate::annotation::Tool;
+
+    /// 空帧会在裁剪前被拒绝，即使模拟确认也不能打开交互桌面的剪贴板。
+    unsafe fn exercise(run: impl FnOnce(&mut Overlay, HWND)) {
+        let w = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            800,
+            600,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!w.is_null());
+        let mut o = Overlay::new(
+            Area::at(0, 0, 1920, 1080),
+            vec![],
+            null_mut(),
+            Default::default(),
+            Default::default(),
+        );
+        o.selection = Selection::Selected(Area::at(20, 20, 640, 380));
+        o.last_range = o.selection.selected();
+        o.toolbar.position = Some((32, 520));
+        run(&mut o, w);
+        if GetCapture() == w {
+            ReleaseCapture();
+        }
+        DestroyWindow(w);
+    }
+    #[test]
+    fn menu_gesture_and_layered_cancel() {
+        unsafe {
+            exercise(|o, w| {
+                o.editor.active = Some(Tool::Pen);
+                o.toolbar.toggle(Color, &o.editor);
+                o.pointer(w, WM_LBUTTONDOWN, (40, 40));
+                o.pointer(w, WM_MOUSEMOVE, (80, 70));
+                o.pointer(w, WM_LBUTTONUP, (80, 70));
+                assert!(!o.editor.locked());
+                assert_eq!(o.editor.active, Some(Tool::Pen));
+                o.pointer(w, WM_LBUTTONDOWN, (40, 40));
+                assert!(o.editor.dragging());
+                assert!(!o.key(w, VK_RETURN) && o.error.is_none());
+                assert!(!o.cancel(w));
+                assert!(!o.editor.can_undo() && !o.editor.dragging());
+                assert_eq!(o.editor.active, Some(Tool::Pen));
+                o.pointer(w, WM_LBUTTONDOWN, (70, 70));
+                o.pointer(w, WM_LBUTTONUP, (90, 80));
+                assert!(o.editor.locked());
+                assert!(!o.cancel(w));
+                o.pointer(w, WM_LBUTTONDOWN, (70, 70));
+                o.pointer(w, WM_LBUTTONUP, (70, 70));
+                assert_eq!(o.editor.selected, Some(0));
+                assert!(!o.key(w, VK_RETURN));
+                assert!(o.error.is_some() && o.editor.can_undo());
+                assert_eq!(o.editor.selected, Some(0));
+                o.key(w, VK_DELETE);
+                assert!(!o.editor.locked());
+                o.pointer(w, WM_LBUTTONDOWN, (70, 70));
+                o.pointer(w, WM_LBUTTONUP, (90, 80));
+                assert!(!o.editor.can_undo());
+                assert_eq!(o.selection.selected(), Some(Area::at(40, 30, 640, 380)));
+            });
+        }
+    }
+    #[test]
+    fn text_menu_ime_and_enter_do_not_confirm_capture() {
+        unsafe {
+            exercise(|o, w| {
+                o.editor.active = Some(Text);
+                o.pointer(w, WM_LBUTTONDOWN, (75, 70));
+                assert!(o.editor.typing());
+                o.event(w, WM_IME_STARTCOMPOSITION, 0, 0);
+                o.key(w, VK_RETURN);
+                o.key(w, VK_ESCAPE);
+                assert!(o.editor.typing());
+                for c in "测试🙂".encode_utf16() {
+                    o.character(w, c);
+                }
+                o.event(w, WM_IME_ENDCOMPOSITION, 0, 0);
+                o.key(w, VK_BACK);
+                o.key(w, VK_DELETE);
+                o.toolbar.toggle(Size, &o.editor);
+                o.key(w, VK_DOWN);
+                o.key(w, VK_RETURN);
+                assert!(o.editor.typing() && o.toolbar.menu.is_none());
+                o.key(w, VK_RETURN);
+                assert!(o.editor.locked() && !o.editor.typing() && o.error.is_none());
+                let m = o.editor.current().unwrap();
+                assert_eq!((m.content.as_str(), m.style.size), ("测试", 18));
+                o.pointer(w, WM_LBUTTONDBLCLK, (76, 71));
+                assert!(o.editor.typing());
+                o.character(w, '新' as u16);
+                assert!(!o.cancel(w));
+                assert_eq!(o.editor.current().unwrap().content, "测试");
+                assert!(!o.cancel(w));
+                assert!(o.cancel(w));
+            });
+        }
+    }
+    #[test]
+    fn abandoned_reselection_cannot_restore_objects_without_a_range() {
+        unsafe {
+            exercise(|o, w| {
+                o.editor.active = Some(Tool::Pen);
+                o.pointer(w, WM_LBUTTONDOWN, (80, 80));
+                o.pointer(w, WM_LBUTTONUP, (80, 80));
+                o.editor.clear();
+                o.editor.dismiss();
+                assert!(o.editor.can_undo());
+                o.pointer(w, WM_LBUTTONDOWN, (750, 80));
+                o.pointer(w, WM_LBUTTONUP, (750, 80));
+                assert!(o.selection.selected().is_none());
+                assert!(!o.editor.can_undo());
+            });
         }
     }
 }
