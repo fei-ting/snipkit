@@ -511,12 +511,68 @@ mod annotated_tests {
         assert_eq!(pixels(&frames, r, &e), v);
     }
     #[test]
+    fn text_box_preview_matches_dib_and_failed_publish_preserves_hidden_text() {
+        let r = Area::at(10, 15, 300, 200);
+        let frames = [screen(r, |x, y| 0x335000 + (x + y) as u32)];
+        let mut e = Editor::default();
+        let source = "第一行\n第二行\n第三行\n第四行\n第五行";
+        e.start_text((45, 35), None, r);
+        e.adjust_draft((245, 115), Some(2));
+        e.track((155, 85), r);
+        e.finish(|_| true);
+        e.insert(source);
+        let m = e.current().unwrap().clone();
+        assert_eq!(m.bounds(), Area::at(45, 35, 110, 50));
+        let mut preview = vec![0; 60000];
+        read_region(&frames, r, &mut preview);
+        render::compose(&e, &frames, r, r, &mut preview).unwrap();
+        e.end_text(true);
+        let clipped = pixels(&frames, r, &e);
+        assert_eq!(preview, clipped);
+        let failed = publish(
+            unsafe { crop(&frames, r, Some(&e)) },
+            || true,
+            || true,
+            |_| false,
+            || {},
+        );
+        assert_eq!(failed, Err("写入失败，原内容可能已丢失，请重试"));
+        assert_eq!(e.current(), Some(&m));
+        e.adjust((100, 85), 0, Some(6));
+        e.track((100, 205), r);
+        e.finish(|_| true);
+        let expanded = pixels(&frames, r, &e);
+        let mut visible = false;
+        let mut revealed = false;
+        for y in r.t..r.b {
+            for x in r.l..r.r {
+                let i = ((y - r.t) * r.w() + x - r.l) as usize;
+                let original = frames[0].pixel(x, y).unwrap();
+                if m.bounds().has(x, y) {
+                    assert_eq!(clipped[i], expanded[i]);
+                    visible |= clipped[i] != original;
+                } else {
+                    assert_eq!(clipped[i], original);
+                    revealed |= expanded[i] != original;
+                }
+            }
+        }
+        assert!(visible && revealed);
+        assert_eq!(e.current().unwrap().content, source);
+        e.undo();
+        assert_eq!(e.current(), None);
+        assert_eq!(pixels(&frames, r, &e), clipped);
+        e.undo();
+        assert!(!e.locked() && !e.can_undo());
+    }
+
+    #[test]
     fn failed_composition_and_clipboard_errors_leave_editing_intact() {
         let r = Area::at(0, 0, 64, 64);
         let frames = [screen(r, |_, _| 0xffffff)];
         let mut e = Editor::default();
         draw(&mut e, Tool::Mosaic, r, (8, 8), (8, 8), 24);
-        e.start_text((20, 20), None);
+        e.start_text((20, 20), None, r);
         e.insert("测试");
         e.end_text(true);
         let before = pixels(&frames, r, &e);
@@ -605,7 +661,7 @@ mod annotated_tests {
         ] {
             draw(&mut e, t, r, a, b, w);
         }
-        e.start_text((950, 130), None);
+        e.start_text((950, 130), None, r);
         e.insert("截图标注测试\n第二行文字");
         e.end_text(true);
         let mut v = vec![0; 1920 * 1080];

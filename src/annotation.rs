@@ -82,6 +82,8 @@ pub(crate) struct Mark {
     pub b: Pt,
     paths: Rc<Vec<Vec<Pt>>>,
     pub content: String,
+    // 自动增高时记录锁定选区的下边界，手动定高后为 None。选区改变时旧历史已清空。
+    auto_grow_to: Option<i32>,
 }
 impl Mark {
     fn new(tool: Tool, style: Style, a: Pt) -> Self {
@@ -96,6 +98,22 @@ impl Mark {
                 vec![]
             }),
             content: String::new(),
+            auto_grow_to: None,
+        }
+    }
+}
+
+/// 选中或正在输入时，边框负责移动，控制点负责调整大小。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Control {
+    Border,
+    Handle(usize),
+}
+impl Control {
+    pub(crate) fn handle(self) -> Option<usize> {
+        match self {
+            Self::Border => None,
+            Self::Handle(id) => Some(id),
         }
     }
 }
@@ -107,7 +125,15 @@ pub(crate) struct Draft {
     touched: [Option<Property>; 3],
     pub caret: usize,
 }
+/// 仅保存拖动前的几何状态，原文、插入点和未提交的样式始终留在草稿内。
+struct TextDrag {
+    editing: bool,
+    frame: Area,
+    auto_grow_to: Option<i32>,
+    minimum: Pt,
+}
 struct Gesture {
+    text: Option<TextDrag>,
     start: Pt,
     last: Pt,
     tolerance: Pt,
@@ -166,9 +192,13 @@ impl Editor {
     pub(crate) fn dragging(&self) -> bool {
         self.gesture.is_some()
     }
-    /// 文字草稿存在且不属于鼠标移动手势时，输入只作用于文字。
+    /// 编辑中的拖动保留输入法关联。仅选中对象时的拖动不会启动输入法。
     pub(crate) fn typing(&self) -> bool {
-        self.draft.is_some() && !self.dragging()
+        self.draft.is_some()
+            && self
+                .gesture
+                .as_ref()
+                .is_none_or(|g| g.text.as_ref().is_some_and(|t| t.editing))
     }
     /// 仅在空画布的截图范围确实改变后调用，保留会话工具属性。
     pub(crate) fn range_changed(&mut self) {
@@ -267,11 +297,13 @@ impl Editor {
         if let Some(d) = self.draft.as_mut() {
             let i = property.apply(&mut d.mark.style);
             d.touched[i] = Some(property);
+            d.mark.grow_text();
         } else if let Some((tool, _)) = self.panel() {
             property.apply(&mut self.defaults[tool as usize]);
             if let Some(i) = self.selected {
                 let mut m = self.items[i].clone();
                 property.apply(&mut m.style);
+                m.grow_text();
                 self.put(Some(i), m);
             }
         }
@@ -292,16 +324,32 @@ impl Editor {
         });
     }
     /// 创建空白输入区，或用命中的原对象开启一次文字修改。
-    pub(crate) fn start_text(&mut self, p: Pt, index: Option<usize>) {
+    pub(crate) fn start_text(&mut self, p: Pt, index: Option<usize>, area: Area) {
+        if !area.valid() {
+            return;
+        }
         self.active = Some(Text);
         self.edit(p, index);
         self.active = None;
+        if let Some(d) = &mut self.draft {
+            if index.is_none() {
+                let (w, h) = (200.min(area.w()), 80.min(area.h()));
+                let x = p.0.clamp(area.l, area.r - w);
+                let y = p.1.clamp(area.t, area.b - h);
+                d.mark.a = (x, y);
+                d.mark.b = (x + w, y + h);
+                d.mark.auto_grow_to = Some(area.b);
+            } else if let Some(offset) = text::caret_at(&d.mark, p) {
+                d.caret = offset;
+            }
+        }
     }
     /// 光标用 UTF-8 字节偏移表示，所有移动均保持在字符边界。
     pub(crate) fn insert(&mut self, s: &str) {
         if let Some(d) = self.draft.as_mut() {
             d.mark.content.insert_str(d.caret, s);
             d.caret += s.len();
+            d.mark.grow_text();
         }
     }
     /// 按 Unicode 字符移动插入点，向左时可同时删除前一个字符。
@@ -320,7 +368,7 @@ impl Editor {
     }
     /// 提交或放弃当前文字，纯空白和未改变的内容不会改动对象和默认值。
     pub(crate) fn end_text(&mut self, commit: bool) {
-        if !self.typing() {
+        if !self.typing() || self.dragging() {
             return;
         }
         let Some(d) = self.draft.take() else { return };
@@ -342,6 +390,7 @@ impl Editor {
             start: p,
             last: p,
             tolerance,
+            text: None,
             handle: None,
             visible: self.active.is_some_and(Tool::continuous),
         });
@@ -349,7 +398,23 @@ impl Editor {
     /// 开始调整命中对象，未命中控制点时移动整个对象。
     pub(crate) fn adjust(&mut self, p: Pt, i: usize, handle: Option<usize>) {
         self.edit(p, Some(i));
+        self.start_adjustment(p, handle, false);
+    }
+    /// 调整正在输入的文本框，不另建或提前提交草稿。
+    pub(crate) fn adjust_draft(&mut self, p: Pt, handle: Option<usize>) {
+        self.start_adjustment(p, handle, true);
+    }
+    fn start_adjustment(&mut self, p: Pt, handle: Option<usize>, editing: bool) {
+        let Some(d) = &self.draft else { return };
+        let m = &d.mark;
+        let text = (m.tool == Text).then(|| TextDrag {
+            editing,
+            frame: m.bounds(),
+            auto_grow_to: m.auto_grow_to,
+            minimum: text::metrics(m.style).unwrap_or((1, 1)),
+        });
         self.gesture = Some(Gesture {
+            text,
             start: p,
             last: p,
             tolerance: (0, 0),
@@ -363,9 +428,14 @@ impl Editor {
             return;
         };
         let m = &mut d.mark;
-        if let Some(i) = d.index {
+        if d.index.is_some() || g.text.is_some() {
             if let Some(id) = g.handle {
-                m.resize(&self.items[i], id, (p.0 - g.start.0, p.1 - g.start.1), area);
+                let delta = (p.0 - g.start.0, p.1 - g.start.1);
+                if let Some(t) = &g.text {
+                    m.resize_text(t, id, delta, area);
+                } else if let Some(i) = d.index {
+                    m.resize(&self.items[i], id, delta, area);
+                }
             } else if p != g.last {
                 m.translate((p.0 - g.last.0, p.1 - g.last.1), area);
             }
@@ -381,6 +451,15 @@ impl Editor {
     /// 整笔移入屏幕间隙时舍弃预览，避免丢失可见马赛克。
     pub(crate) fn finish(&mut self, covered: impl FnOnce(&Mark) -> bool) {
         let Some(g) = self.gesture.take() else { return };
+        if let (Some(t), Some(d)) = (&g.text, &mut self.draft) {
+            // 整框上移后才补足先前被选区底边截断的高度，避免移动中框体跳动。
+            if g.handle.is_none() && d.mark.a.1 < t.frame.t {
+                d.mark.grow_text();
+            }
+            if t.editing {
+                return;
+            }
+        }
         let Some(d) = self.draft.take() else { return };
         if g.visible && d.mark.valid() && (d.mark.tool != Mosaic || covered(&d.mark)) {
             self.put(d.index, d.mark);
@@ -388,8 +467,20 @@ impl Editor {
     }
     /// 只退出当前一层，返回是否消费了本次取消。
     pub(crate) fn dismiss(&mut self) -> bool {
+        if let Some(t) = self
+            .gesture
+            .take()
+            .and_then(|g| g.text)
+            .filter(|t| t.editing)
+        {
+            if let Some(d) = &mut self.draft {
+                d.mark.a = (t.frame.l, t.frame.t);
+                d.mark.b = (t.frame.r, t.frame.b);
+                d.mark.auto_grow_to = t.auto_grow_to;
+            }
+            return true;
+        }
         if self.draft.take().is_some() {
-            self.gesture = None;
             return true;
         }
         self.active.take().is_some() || self.selected.take().is_some()

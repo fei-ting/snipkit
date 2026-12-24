@@ -1,7 +1,7 @@
 //! 在单一虚拟桌面窗口上显示各屏快照，拖动跨越不同缩放率的屏幕时仍保持物理坐标连续。
 use super::*;
 use annotation::{
-    render, text, Editor, Property, Pt,
+    render, text, Control, Editor, Property, Pt,
     Tool::{Arrow, Text},
     COLORS,
 };
@@ -141,6 +141,16 @@ unsafe fn draw_frame(dc: HDC, src: HDC, frame: Area, r: Area, selection: Area) -
         })
 }
 
+fn adjustment_cursor(handle: Option<usize>) -> *const u16 {
+    match handle {
+        None => IDC_SIZEALL,
+        Some(0 | 2) => IDC_SIZENWSE,
+        Some(1 | 3) => IDC_SIZENESW,
+        Some(4 | 6) => IDC_SIZENS,
+        _ => IDC_SIZEWE,
+    }
+}
+
 /// 持有当前选区与各屏冻结画面，关闭时一并释放。
 pub(crate) struct Overlay {
     /// 虚拟桌面物理范围，原点可能为负数。
@@ -162,6 +172,8 @@ pub(crate) struct Overlay {
     ime_enabled: bool,
     composing: bool,
     surrogate: Option<u16>,
+    // 框外双击的第一次按下只提交文字，第二次按下不能继续触发复制。
+    text_click_consumed: bool,
     last_range: Option<Area>,
     /// 只有已经画到屏幕的预览才能通过单击锁定。
     painted: Option<Area>,
@@ -211,6 +223,7 @@ impl Overlay {
             ime_enabled: true,
             composing: false,
             surrogate: None,
+            text_click_consumed: false,
             last_range: None,
             levels,
             inspector: automation::Inspector::default(),
@@ -283,7 +296,7 @@ impl Overlay {
                 if !self
                     .editor
                     .visible()
-                    .any(|m| m.bounds(area).intersect(part).valid())
+                    .any(|m| m.bounds().intersect(part).valid())
                 {
                     continue;
                 }
@@ -346,6 +359,8 @@ impl Overlay {
         if self.buffer.is_none() {
             self.buffer = BackBuffer::new(screen);
         }
+        // 多个重绘块共用同一份光标和溢出状态，避免提示跨块时缺边。
+        let text_layout = self.text_layout();
         // 按实际屏幕分块，避免把复用位图中未覆盖的像素回贴到屏幕间隙。
         for f in &self.frames {
             let r = f.area.intersect(dirty);
@@ -357,7 +372,7 @@ impl Overlay {
                     return false;
                 }
                 p.dc = dc;
-                self.draw_controls(&p, &layout, label, tile);
+                self.draw_controls(&p, &layout, label, tile, text_layout.as_ref());
                 p.dc = screen;
                 true
             }) {
@@ -382,7 +397,14 @@ impl Overlay {
         self.inspector.request(hw as usize, self.bounds, hit);
     }
 
-    unsafe fn draw_controls(&self, p: &Paint, layout: &Layout, label: Area, tile: Area) {
+    unsafe fn draw_controls(
+        &self,
+        p: &Paint,
+        layout: &Layout,
+        label: Area,
+        tile: Area,
+        text_layout: Option<&text::Layout>,
+    ) {
         let a = self.selection.display();
         let s = |n| p.s(n);
         let dc = p.dc;
@@ -431,8 +453,10 @@ impl Overlay {
             .filter(|_| self.editor.selected.is_some() || self.editor.typing())
         {
             let handles = m.handles();
-            if m.tool != Arrow {
-                let b = m.bounds(a).intersect(a);
+            if m.tool == Text {
+                self.draw_text_frame(p, m.bounds(), tile);
+            } else if m.tool != Arrow {
+                let b = m.bounds().intersect(a);
                 let pen = CreatePen(PS_DASH, 1, color(MINT));
                 if !pen.is_null() {
                     let old = SelectObject(dc, pen);
@@ -443,15 +467,26 @@ impl Overlay {
                     DeleteObject(pen);
                 }
             }
+            if let Some(l) = text_layout {
+                if let Some((x, y)) = l.caret {
+                    p.fill(
+                        Area::at(x, y, 2, l.height).intersect(m.bounds()),
+                        m.style.color,
+                    );
+                }
+                if l.overflow {
+                    self.draw_overflow(p, m.bounds());
+                }
+            }
             for (x, y) in handles {
                 let n = scale(self.monitor((x, y)).1, 6);
-                p.fill(Area::at(x - n / 2, y - n / 2, n, n), MINT);
-            }
-            if let Some(l) = self.text_layout(a) {
-                p.fill(
-                    Area::at(l.caret.0, l.caret.1, 2, l.height).intersect(a),
-                    m.style.color,
-                );
+                let handle = Area::at(x - n / 2, y - n / 2, n, n);
+                if m.tool == Text {
+                    p.fill(handle, TEAL);
+                    p.fill(Area::at(handle.l + 1, handle.t + 1, n - 2, n - 2), MINT);
+                } else {
+                    p.fill(handle, MINT);
+                }
             }
         }
         if let Some(((x, y), 0)) = self.brush {
@@ -472,13 +507,66 @@ impl Overlay {
         }
         layout.draw(dc, &self.toolbar, &self.editor, self.error, tile);
     }
-    fn text_layout(&self, a: Area) -> Option<text::Layout> {
-        let d = self
+    /// 在排版范围外侧画虚线，深色外沿保证浅色背景下也能辨认边框。
+    unsafe fn draw_text_frame(&self, p: &Paint, a: Area, tile: Area) {
+        let dpi = self.monitor((a.l, a.t)).1;
+        let dash = scale(dpi, 5);
+        let step = (dash + scale(dpi, 3)) as usize;
+        let draw = |segment: Area, dx, dy| {
+            if segment.intersect(tile).valid() {
+                p.fill(segment, MINT);
+            }
+            let edge = segment.shift(dx, dy);
+            if edge.intersect(tile).valid() {
+                p.fill(edge, TEAL);
+            }
+        };
+        for x in (a.l..a.r).step_by(step) {
+            let w = dash.min(a.r - x);
+            draw(Area::at(x, a.t - 1, w, 1), 0, -1);
+            draw(Area::at(x, a.b, w, 1), 0, 1);
+        }
+        for y in (a.t..a.b).step_by(step) {
+            let h = dash.min(a.b - y);
+            draw(Area::at(a.l - 1, y, 1, h), -1, 0);
+            draw(Area::at(a.r, y, 1, h), 1, 0);
+        }
+    }
+
+    /// 省略号位于下边中点与右下角之间。窄框放到下边外侧，避开控制点。
+    unsafe fn draw_overflow(&self, p: &Paint, a: Area) {
+        let x = a.r - a.w() / 4;
+        let dpi = self.monitor((x, a.b)).1;
+        let s = |n| scale(dpi, n);
+        let (w, h) = (s(16), s(8));
+        let y = if a.w() >= s(52) {
+            a.b - h / 2
+        } else {
+            a.b + s(4)
+        };
+        let y = if y + h > self.bounds.h() {
+            (a.b - s(4) - h).max(0)
+        } else {
+            y
+        };
+        let x = x.clamp(w / 2, (self.bounds.w() - w / 2).max(w / 2));
+        p.fill(Area::at(x - w / 2, y, w, h), DARK);
+        for offset in [-4, 0, 4] {
+            p.fill(
+                Area::at(x + s(offset) - s(1), y + h / 2 - s(1), s(2), s(2)),
+                MINT,
+            );
+        }
+    }
+    fn text_layout(&self) -> Option<text::Layout> {
+        let m = self.editor.current().filter(|m| m.tool == Text)?;
+        let caret = self
             .editor
             .draft
             .as_ref()
-            .filter(|_| self.editor.typing())?;
-        text::layout(&d.mark, a, Some(d.caret))
+            .filter(|_| self.editor.typing())
+            .map(|d| d.caret);
+        text::layout(m, caret)
     }
     unsafe fn confirm(&mut self, hw: HWND) -> bool {
         let Some(area) = self.selection.selected() else {
@@ -573,15 +661,34 @@ impl Overlay {
     }
     unsafe fn refresh(&mut self, hw: HWND) {
         self.sync_ime(hw);
-        if let Some(l) = self.text_layout(self.selection.display()) {
-            text::position_ime(hw, &l);
+        if self.editor.typing() {
+            if let Some(l) = self.text_layout() {
+                text::position_ime(hw, &l);
+            }
         }
         InvalidateRect(hw, null(), 0);
     }
-    unsafe fn damage(hw: HWND, a: Area) {
+    unsafe fn damage_mark(&self, hw: HWND) {
+        if let Some(m) = self.editor.current() {
+            let a = m.bounds();
+            // 窄框的溢出提示可能在框外，按提示所在显示器的缩放率刷新。
+            let pad = if m.tool == Text {
+                scale(self.monitor((a.r - a.w() / 4, a.b)).1, 12).max(18)
+            } else {
+                18
+            };
+            Self::damage(hw, a, pad);
+        }
+    }
+    unsafe fn damage(hw: HWND, a: Area, pad: i32) {
         InvalidateRect(
             hw,
-            &rect(Area::at(a.l - 18, a.t - 18, a.w() + 36, a.h() + 36)),
+            &rect(Area::at(
+                a.l - pad,
+                a.t - pad,
+                a.w() + 2 * pad,
+                a.h() + 2 * pad,
+            )),
             0,
         );
     }
@@ -654,6 +761,15 @@ impl Overlay {
         false
     }
 
+    fn draft_control(&self, p: Pt) -> Option<Control> {
+        if !self.selection.display().has(p.0, p.1) {
+            return None;
+        }
+        self.editor
+            .current()?
+            .control_at(p, |q| scale(self.monitor(q).1, 10))
+    }
+
     unsafe fn cursor(
         &mut self,
         hw: HWND,
@@ -676,7 +792,17 @@ impl Overlay {
         } else if self.toolbar.menu.is_some() {
             IDC_ARROW
         } else if self.editor.typing() {
-            IDC_IBEAM
+            match self.draft_control(p) {
+                Some(control) => adjustment_cursor(control.handle()),
+                None if self
+                    .editor
+                    .current()
+                    .is_some_and(|m| m.bounds().has(p.0, p.1)) =>
+                {
+                    IDC_IBEAM
+                }
+                None => IDC_ARROW,
+            }
         } else if let Some(t) = self.editor.active {
             if !inside {
                 IDC_ARROW
@@ -692,13 +818,10 @@ impl Overlay {
                 null()
             }
         } else if let Some((i, h)) = hit {
-            match h {
-                None => IDC_SIZEALL,
-                Some(_) if self.editor.tool_at(i) == Arrow => IDC_CROSS,
-                Some(0 | 2) => IDC_SIZENWSE,
-                Some(1 | 3) => IDC_SIZENESW,
-                Some(4 | 6) => IDC_SIZENS,
-                _ => IDC_SIZEWE,
+            if h.is_some() && self.editor.tool_at(i) == Arrow {
+                IDC_CROSS
+            } else {
+                adjustment_cursor(h)
             }
         } else if self.editor.locked() {
             IDC_ARROW
@@ -714,7 +837,7 @@ impl Overlay {
         };
         if brush != self.brush {
             for ((x, y), n) in [self.brush, brush].into_iter().flatten() {
-                Self::damage(hw, Area::at(x - n / 2, y - n / 2, n, n));
+                Self::damage(hw, Area::at(x - n / 2, y - n / 2, n, n), 18);
             }
             self.brush = brush;
         }
@@ -731,6 +854,9 @@ impl Overlay {
         let release = msg == WM_LBUTTONUP;
         let moving = msg == WM_MOUSEMOVE;
         let double = msg == WM_LBUTTONDBLCLK;
+        if !moving && !release && std::mem::take(&mut self.text_click_consumed) && double {
+            return false;
+        }
         if previous.active() {
             self.selection.track(p, self.limits(), release);
             if release {
@@ -758,9 +884,7 @@ impl Overlay {
             return false;
         } else if self.editor.dragging() {
             let a = previous.display();
-            if let Some(m) = self.editor.current() {
-                Self::damage(hw, m.bounds(a));
-            }
+            self.damage_mark(hw);
             // 虚拟桌面的末列和末行无法继续向外拖，允许外框贴到排除边界。
             let mut point = p;
             if matches!(
@@ -775,9 +899,7 @@ impl Overlay {
                 }
             }
             self.editor.track(point, a);
-            if let Some(m) = self.editor.current() {
-                Self::damage(hw, m.bounds(a));
-            }
+            self.damage_mark(hw);
             if self.editor.active.is_some() {
                 self.cursor(hw, p, Mode::New, None, None);
             }
@@ -794,7 +916,11 @@ impl Overlay {
             if let Some(a) = previous.selected() {
                 let layout = self.layout(a);
                 let action = layout.hit(p);
-                let hit = self.editor.hit(p, a, |q| scale(self.monitor(q).1, 10));
+                let hit = if self.editor.typing() || action.is_some() {
+                    None
+                } else {
+                    self.editor.hit(p, a, |q| scale(self.monitor(q).1, 10))
+                };
                 let dpi = self.monitor(p).1;
                 mode = a.hit(x, y, scale(dpi, 8));
                 if moving {
@@ -815,11 +941,20 @@ impl Overlay {
                 }
                 self.error = None;
                 if self.editor.typing() {
-                    let caret = self.editor.current().and_then(|m| text::caret_at(m, a, p));
-                    if let (Some(d), Some(offset)) = (&mut self.editor.draft, caret) {
-                        d.caret = offset;
-                    } else {
-                        self.editor.end_text(true);
+                    if let Some(control) = self.draft_control(p) {
+                        SetCapture(hw);
+                        if GetCapture() == hw {
+                            self.editor.adjust_draft(p, control.handle());
+                        }
+                    } else if let Some(d) = &mut self.editor.draft {
+                        if d.mark.bounds().has(x, y) {
+                            if let Some(offset) = text::caret_at(&d.mark, p) {
+                                d.caret = offset;
+                            }
+                        } else {
+                            self.editor.end_text(true);
+                            self.text_click_consumed = true;
+                        }
                     }
                     self.refresh(hw);
                     return false;
@@ -830,7 +965,7 @@ impl Overlay {
                     return false;
                 }
                 if self.editor.active == Some(Text) {
-                    self.editor.start_text(p, None);
+                    self.editor.start_text(p, None, a);
                     self.refresh(hw);
                     return false;
                 }
@@ -838,7 +973,7 @@ impl Overlay {
                     if let Some((i, _)) =
                         hit.filter(|(i, _)| double && self.editor.tool_at(*i) == Text)
                     {
-                        self.editor.start_text(p, Some(i));
+                        self.editor.start_text(p, Some(i), a);
                     } else {
                         SetCapture(hw);
                         if GetCapture() != hw {
@@ -965,7 +1100,12 @@ impl Overlay {
         false
     }
     unsafe fn character(&mut self, hw: HWND, unit: u16) {
-        if !self.editor.typing() || self.toolbar.menu.is_some() || unit < 32 || unit == 127 {
+        if !self.editor.typing()
+            || self.editor.dragging()
+            || self.toolbar.menu.is_some()
+            || unit < 32
+            || unit == 127
+        {
             return;
         }
         if (0xd800..=0xdbff).contains(&unit) {
@@ -1038,7 +1178,7 @@ impl Overlay {
 mod tests {
     use super::*;
 
-    unsafe fn buffer() -> BackBuffer {
+    pub(super) unsafe fn buffer() -> BackBuffer {
         let display = GetDC(null_mut());
         assert!(!display.is_null());
         let result = BackBuffer::new(display);
@@ -1208,6 +1348,196 @@ mod input_tests {
             });
         }
     }
+    #[test]
+    fn text_box_drag_keeps_the_draft_and_ime_until_commit() {
+        unsafe {
+            exercise(|o, w| {
+                let a = o.selection.display();
+                o.editor.active = Some(Text);
+                o.pointer(w, WM_LBUTTONDOWN, (655, 395));
+                assert_eq!(
+                    o.editor.current().unwrap().bounds(),
+                    Area::at(460, 320, 200, 80)
+                );
+                assert_eq!(o.editor.current().unwrap().handles().len(), 8);
+                o.character(w, '甲' as u16);
+                o.pointer(w, WM_LBUTTONDOWN, (460, 360));
+                o.pointer(w, WM_MOUSEMOVE, (390, 350));
+                assert!(o.editor.dragging() && o.editor.typing() && o.ime_enabled);
+                assert!(!o.key(w, VK_RETURN));
+                assert_eq!(o.editor.current().unwrap().a, (390, 320));
+                assert!(!o.key(w, VK_ESCAPE));
+                assert!(o.editor.typing() && !o.editor.dragging());
+                assert_eq!(o.editor.current().unwrap().a, (460, 320));
+                o.pointer(w, WM_LBUTTONDOWN, (560, 320));
+                o.pointer(w, WM_LBUTTONUP, (500, 260));
+                o.pointer(w, WM_LBUTTONDOWN, (490, 260));
+                o.pointer(w, WM_LBUTTONUP, (410, 200));
+                assert_eq!(
+                    o.editor.current().unwrap().bounds(),
+                    Area::at(380, 200, 200, 140)
+                );
+                o.pointer(w, WM_LBUTTONDOWN, (490, 310));
+                o.character(w, '乙' as u16);
+                assert_eq!(o.editor.current().unwrap().content, "甲乙");
+                assert!(!o.editor.can_undo());
+                o.pointer(w, WM_LBUTTONDOWN, (30, 35));
+                assert!(o.editor.locked() && !o.editor.typing());
+                assert_eq!(o.selection.selected(), Some(a));
+                assert!(!o.pointer(w, WM_LBUTTONDBLCLK, (30, 35)));
+                assert!(o.error.is_none() && !o.editor.dragging());
+                o.editor.undo();
+                assert!(!o.editor.locked() && !o.editor.can_undo());
+            });
+        }
+    }
+
+    #[test]
+    fn text_box_selected_drag_and_reedit_restore_the_correct_snapshot() {
+        unsafe {
+            exercise(|o, w| {
+                let area = o.selection.display();
+                o.editor.active = Some(Text);
+                o.pointer(w, WM_LBUTTONDOWN, (100, 100));
+                o.character(w, '甲' as u16);
+                o.key(w, VK_RETURN);
+                let original = o.editor.current().unwrap().clone();
+                o.pointer(w, WM_LBUTTONDOWN, (300, 180));
+                o.pointer(w, WM_MOUSEMOVE, (400, 210));
+                assert!(!o.editor.typing() && !o.ime_enabled);
+                o.pointer(w, WM_LBUTTONUP, (400, 210));
+                let resized = o.editor.current().unwrap().clone();
+                assert_eq!(resized.bounds(), Area::at(100, 100, 300, 110));
+                o.pointer(w, WM_LBUTTONDBLCLK, (110, 112));
+                o.character(w, '乙' as u16);
+                let draft = o.editor.current().unwrap().clone();
+                assert_ne!(draft.content, resized.content);
+                o.pointer(w, WM_LBUTTONDOWN, (250, 210));
+                o.pointer(w, WM_MOUSEMOVE, (250, 360));
+                assert_eq!(o.editor.current().unwrap().b, (400, 360));
+                o.event(w, WM_CAPTURECHANGED, 0, 0);
+                assert!(o.editor.typing() && !o.editor.dragging());
+                assert_eq!(o.editor.current(), Some(&draft));
+                assert!(!o.event(w, WM_RBUTTONDOWN, 0, 0));
+                assert_eq!(o.editor.current(), Some(&resized));
+                o.editor.undo();
+                assert_eq!(o.editor.visible().next(), Some(&original));
+                assert_eq!(o.selection.selected(), Some(area));
+            });
+        }
+    }
+
+    #[test]
+    fn text_box_paints_handles_caret_and_overflow_only_while_active() {
+        unsafe {
+            exercise(|o, w| {
+                let area = o.selection.display();
+                o.editor.start_text((90, 90), None, area);
+                let target = super::tests::buffer();
+                let mut paint = Paint::begin(w, 96);
+                let old = paint.dc;
+                paint.dc = target.dc;
+                for state in 0..3 {
+                    paint.fill(area, WHITE);
+                    if state == 1 {
+                        o.editor.adjust_draft((190, 170), Some(6));
+                        o.editor.track((190, 150), area);
+                        o.editor.finish(|_| true);
+                        o.editor
+                            .insert("这是第一行文字\n行尾自动换行\n二三四五六七八\n这里还有更多");
+                    } else if state == 2 {
+                        o.editor.end_text(true);
+                        o.editor.dismiss();
+                    }
+                    let layout = o.text_layout();
+                    let tile = Area::at(60, 60, 260, 150);
+                    // 无真实帧，预览底色由 read_region 按屏幕间隙填黑。
+                    assert!(o.preview(paint.dc, area, tile));
+                    o.draw_controls(
+                        &paint,
+                        &o.layout(area),
+                        Area::default(),
+                        tile,
+                        layout.as_ref(),
+                    );
+                    let pixel = |x, y| GetPixel(target.dc, x, y);
+                    if state == 0 {
+                        assert_eq!(pixel(90, 105), color(COLORS[0]));
+                        assert_eq!(pixel(123, 90), color(0));
+                        assert!((110..145).any(|x| pixel(x, 89) == color(MINT)));
+                        assert_eq!(pixel(150, 145), color(0));
+                        for (x, y) in o.editor.current().unwrap().handles() {
+                            assert_eq!(pixel(x, y), color(MINT));
+                        }
+                    } else if state == 1 {
+                        assert!(layout.unwrap().overflow);
+                        assert_eq!(pixel(240, 150), color(MINT));
+                        assert_eq!(pixel(190, 150), color(MINT));
+                    } else {
+                        assert!(layout.is_none());
+                        assert_eq!(pixel(240, 150), color(0));
+                        assert_eq!(pixel(190, 150), color(0));
+                    }
+                }
+                paint.dc = old;
+            });
+        }
+    }
+
+    /// 用合成底图测量调宽、折行和预览绘制，不采集桌面，不访问剪贴板。
+    #[test]
+    #[ignore = "单独运行 Release 文本框拖动采样"]
+    fn text_box_resize_release_sample() {
+        unsafe {
+            exercise(|o, w| {
+                let area = Area::at(0, 0, 1920, 1080);
+                o.selection = Selection::Selected(area);
+                o.toolbar.position = Some((1000, 800));
+                o.editor.start_text((45, 60), None, area);
+                o.editor.adjust_draft((245, 100), Some(5));
+                o.editor.track((650, 100), area);
+                o.editor.finish(|_| true);
+                o.editor.insert(&"中文标注测试 ABC 123 ".repeat(48));
+                o.editor.adjust_draft((650, 100), Some(5));
+                let mut paint = Paint::begin(w, 96);
+                let target = super::tests::buffer();
+                let old = paint.dc;
+                paint.dc = target.dc;
+                let mut times = vec![];
+                let mut baseline = 0;
+                for i in 0..55 {
+                    let start = std::time::Instant::now();
+                    o.editor.track((650 - (i % 26) * 12, 100), area);
+                    let text = o.text_layout().unwrap();
+                    let layout = o.layout(area);
+                    let dirty = Area::at(20, 35, 660, 1045);
+                    for y in (dirty.t..dirty.b).step_by(TILE_H as usize) {
+                        let tile = Area::at(dirty.l, y, dirty.w(), TILE_H).intersect(dirty);
+                        assert_ne!(SetWindowOrgEx(target.dc, tile.l, tile.t, null_mut()), 0);
+                        assert!(o.preview(target.dc, area, tile));
+                        o.draw_controls(&paint, &layout, Area::default(), tile, Some(&text));
+                    }
+                    assert_ne!(GdiFlush(), 0);
+                    if i >= 5 {
+                        times.push(start.elapsed());
+                    }
+                    if i == 4 {
+                        baseline = GetGuiResources(GetCurrentProcess(), 0);
+                    }
+                }
+                paint.dc = old;
+                times.sort_unstable();
+                println!(
+                    "1920 × 1080 合成画面，文本框调宽 50 帧，P95 = {:?}，GDI 对象 {} → {}",
+                    times[47],
+                    baseline,
+                    GetGuiResources(GetCurrentProcess(), 0)
+                );
+                assert_eq!(baseline, GetGuiResources(GetCurrentProcess(), 0));
+            });
+        }
+    }
+
     #[test]
     fn text_menu_ime_and_enter_do_not_confirm_capture() {
         unsafe {

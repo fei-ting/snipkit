@@ -76,6 +76,25 @@ fn clipped(a: Pt, b: Pt, r: Area) -> Option<(Pt, Pt)> {
     };
     (lo <= hi).then(|| (point(lo), point(hi)))
 }
+/// 按下时固定对边，拖回原位后仍使用原始尺寸。字号增大后允许保留已经更小的框。
+fn resized(mut a: Area, id: usize, delta: Pt, r: Area, minimum: Pt) -> Area {
+    let w = minimum.0.clamp(1, a.w());
+    let h = minimum.1.clamp(1, a.h());
+    if matches!(id, 0 | 3 | 7) {
+        a.l = (a.l + delta.0).clamp(r.l, a.r - w);
+    }
+    if matches!(id, 1 | 2 | 5) {
+        a.r = (a.r + delta.0).clamp(a.l + w, r.r);
+    }
+    if matches!(id, 0 | 1 | 4) {
+        a.t = (a.t + delta.1).clamp(r.t, a.b - h);
+    }
+    if matches!(id, 2 | 3 | 6) {
+        a.b = (a.b + delta.1).clamp(a.t + h, r.b);
+    }
+    a
+}
+
 impl Mark {
     pub(super) fn valid(&self) -> bool {
         match self.tool {
@@ -150,8 +169,8 @@ impl Mark {
             at(0., -0.25),
         ]
     }
-    /// 返回几何约束范围，笔迹以中心线为准，文字以排版起点和最小可用空间为准。
-    fn limits(&self, r: Area) -> Area {
+    /// 返回几何约束范围，笔迹以中心线为准，文字以完整文本框为准。
+    fn limits(&self) -> Area {
         match self.tool {
             Pen | Mosaic => {
                 let mut a = span(self.a, self.a);
@@ -165,19 +184,12 @@ impl Mark {
                 });
                 a
             }
-            Text => {
-                let (w, h) = text::metrics(self.style).unwrap_or((1, 1));
-                Area::at(self.a.0, self.a.1, w.min(r.w()), h.min(r.h()))
-            }
             _ => span(self.a, self.b),
         }
     }
     /// 对象实际外接框，包含笔触半径以及可能被选区裁掉的箭翼。
-    pub(crate) fn bounds(&self, r: Area) -> Area {
-        if self.tool == Text {
-            return text::layout(self, r, None).map_or(r, |l| l.bounds);
-        }
-        let a = self.limits(r);
+    pub(crate) fn bounds(&self) -> Area {
+        let a = self.limits();
         let pad = match self.tool {
             Pen | Mosaic => self.style.size / 2,
             Arrow => self.style.size * 2,
@@ -186,7 +198,7 @@ impl Mark {
         Area::at(a.l - pad, a.t - pad, a.w() + pad * 2, a.h() + pad * 2)
     }
     pub(super) fn translate(&mut self, delta: Pt, r: Area) {
-        let a = self.limits(r);
+        let a = self.limits();
         let dx = delta.0.clamp(r.l - a.l, r.r - a.r);
         let dy = delta.1.clamp(r.t - a.t, r.b - a.b);
         self.a = (self.a.0 + dx, self.a.1 + dy);
@@ -196,7 +208,7 @@ impl Mark {
     pub(crate) fn handles(&self) -> Vec<Pt> {
         match self.tool {
             Arrow => vec![self.a, self.b],
-            Rectangle | Oval => {
+            Rectangle | Oval | Text => {
                 let h = span(self.a, self.b).handles();
                 [0, 1, 3, 2, 4, 7, 5, 6].map(|i| (h[i].0, h[i].1)).to_vec()
             }
@@ -234,19 +246,7 @@ impl Mark {
                 self.b = end;
             }
         } else {
-            let mut a = span(old.a, old.b);
-            if matches!(id, 0 | 3 | 7) {
-                a.l = (a.l + delta.0).clamp(r.l, a.r - 20);
-            }
-            if matches!(id, 1 | 2 | 5) {
-                a.r = (a.r + delta.0).clamp(a.l + 20, r.r);
-            }
-            if matches!(id, 0 | 1 | 4) {
-                a.t = (a.t + delta.1).clamp(r.t, a.b - 20);
-            }
-            if matches!(id, 2 | 3 | 6) {
-                a.b = (a.b + delta.1).clamp(a.t + 20, r.b);
-            }
+            let a = resized(span(old.a, old.b), id, delta, r, (20, 20));
             if a == span(old.a, old.b) {
                 self.a = old.a;
                 self.b = old.b;
@@ -256,7 +256,46 @@ impl Mark {
             }
         }
     }
-    fn contains(&self, p: Pt, r: Area) -> bool {
+    pub(super) fn resize_text(&mut self, t: &TextDrag, id: usize, delta: Pt, r: Area) {
+        let a = resized(t.frame, id, delta, r, t.minimum);
+        self.a = (a.l, a.t);
+        self.b = (a.r, a.b);
+        // 仅根据手动改动判定定高，先前预览产生的自动增高不影响本次判定。
+        self.auto_grow_to = if a.h() == t.frame.h() {
+            t.auto_grow_to
+        } else {
+            None
+        };
+        if a.w() != t.frame.w() {
+            self.grow_text();
+        }
+    }
+    /// 控制点优先，文本框的虚线间隙也可拖动。调用方先检查选区范围。
+    pub(crate) fn control_at(&self, p: Pt, side: impl Fn(Pt) -> i32) -> Option<Control> {
+        if let Some((id, _)) = self
+            .handles()
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, q)| {
+                let n = side(q);
+                Area::at(q.0 - n / 2, q.1 - n / 2, n, n).has(p.0, p.1)
+            })
+            .min_by_key(|&(_, q)| (p.0 - q.0).pow(2) + (p.1 - q.1).pow(2))
+        {
+            return Some(Control::Handle(id));
+        }
+        if self.tool == Text {
+            let a = self.bounds();
+            let pad = (side(p) / 4).max(1);
+            let x = (p.0 - a.l).min(a.r - 1 - p.0);
+            let y = (p.1 - a.t).min(a.b - 1 - p.1);
+            if (-pad..pad).contains(&x.min(y)) {
+                return Some(Control::Border);
+            }
+        }
+        None
+    }
+    fn contains(&self, p: Pt) -> bool {
         let pt = fp(p);
         let half = self.style.size as f64 / 2.;
         match self.tool {
@@ -308,7 +347,7 @@ impl Mark {
                 });
                 hit
             }
-            Text => self.bounds(r).has(p.0, p.1),
+            Text => text::hit(self, p),
         }
     }
 }
@@ -324,24 +363,15 @@ impl Editor {
             return None;
         }
         if let Some(i) = self.selected {
-            if let Some((id, _)) = self.items[i]
-                .handles()
-                .into_iter()
-                .enumerate()
-                .filter(|&(_, q)| {
-                    let n = side(q);
-                    Area::at(q.0 - n / 2, q.1 - n / 2, n, n).has(p.0, p.1)
-                })
-                .min_by_key(|&(_, q)| (p.0 - q.0).pow(2) + (p.1 - q.1).pow(2))
-            {
-                return Some((i, Some(id)));
+            if let Some(control) = self.items[i].control_at(p, side) {
+                return Some((i, control.handle()));
             }
         }
         for mosaic in [false, true] {
             if let Some(i) = self
                 .items
                 .iter()
-                .rposition(|m| (m.tool == Mosaic) == mosaic && m.contains(p, r))
+                .rposition(|m| (m.tool == Mosaic) == mosaic && m.contains(p))
             {
                 return Some((i, None));
             }

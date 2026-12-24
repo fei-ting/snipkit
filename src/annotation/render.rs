@@ -48,13 +48,13 @@ impl Canvas<'_> {
         }
     }
     /// 按 8 × 8 子像素中心计覆盖率。水平区间一次换算，避免相切处残留极淡的额外像素。
-    fn shape(&mut self, m: &Mark, r: Area) -> Option<()> {
-        let cut = m.bounds(r).intersect(self.tile);
+    fn shape(&mut self, m: &Mark) -> Option<()> {
+        let cut = m.bounds().intersect(self.tile);
         if !cut.valid() {
             return Some(());
         }
         let poly = m.arrow();
-        let a = m.bounds(r);
+        let a = m.bounds();
         let (rx, ry) = (a.w() as f64 / 2., a.h() as f64 / 2.);
         let (cx, cy) = (a.l as f64 + rx, a.t as f64 + ry);
         let mut row = vec![0f64; cut.w() as usize];
@@ -219,8 +219,8 @@ pub(crate) fn compose(
     for m in editor.visible() {
         let color = m.style.color;
         match m.tool {
-            Rectangle => target.rectangle(m.bounds(area), m.style.size, color),
-            Oval | Arrow => target.shape(m, area)?,
+            Rectangle => target.rectangle(m.bounds(), m.style.size, color),
+            Oval | Arrow => target.shape(m)?,
             Pen => stroke(m, tile, |x, y, a| target.mix(x, y, color, a)),
             Text => text::paint(m, area, tile, |x, y, a| target.mix(x, y, color, a))?,
             Mosaic => {}

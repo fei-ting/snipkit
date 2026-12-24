@@ -61,145 +61,219 @@ impl Font {
             != 0)
             .then_some((size.cx, size.cy))
     }
+    fn fit(&self, units: &[u16], width: i32) -> Option<usize> {
+        if units.is_empty() || width <= 0 {
+            return Some(0);
+        }
+        let mut fit = 0;
+        let ok = unsafe {
+            GetTextExtentExPointW(
+                self.dc,
+                units.as_ptr(),
+                units.len().try_into().ok()?,
+                width,
+                &mut fit,
+                null_mut(),
+                &mut SIZE::default(),
+            )
+        };
+        (ok != 0).then_some(fit.max(0) as usize)
+    }
 }
 pub(super) fn metrics(s: Style) -> Option<Pt> {
     Font::new(s)?.measure(&['汉' as u16])
 }
 
-pub(crate) struct Layout {
-    pub bounds: Area,
-    pub caret: Pt,
-    pub height: i32,
-    lines: Vec<Vec<u16>>,
-    // 每行在原文的字节位置和展开制表符后的 UTF-16 偏移，供鼠标定位使用。
-    starts: Vec<(usize, usize)>,
+/// 一行可见文字，start 是原文中的 UTF-8 字节偏移。
+struct Row {
+    start: usize,
+    units: Vec<u16>,
+    width: i32,
 }
 
-/// 按可用宽度对原文动态折行，仅保留与选区相交的行。caret 为 UTF-8 字节偏移。
-pub(crate) fn layout(m: &Mark, r: Area, caret: Option<usize>) -> Option<Layout> {
-    let font = Font::new(m.style)?;
-    let (_, height) = font.measure(&['汉' as u16])?;
-    let (x, mut y) = m.a;
-    let width = (r.r - x).max(1);
-    let mut lines = Vec::new();
-    let mut starts = Vec::new();
-    let mut max_width = 1;
-    let mut cursor = m.a;
-    let mut offset = 0;
-    for line in m.content.split('\n') {
-        if y >= r.b {
-            break;
-        }
-        let mut units = Vec::new();
-        let mut position = None;
-        for (i, c) in line.char_indices() {
-            if caret == Some(offset + i) {
-                position = Some(units.len());
-            }
-            if c == '\t' {
-                units.extend([32; 4]);
-            } else {
-                units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
-            }
-        }
-        if caret == Some(offset + line.len()) {
-            position = Some(units.len());
-        }
-        offset += line.len() + 1;
-        let mut start = 0;
-        loop {
-            let rest = &units[start..];
-            let mut n = 0;
-            if !rest.is_empty() {
-                // 每次只测一行可能用到的前缀，避免长段落逐行扫描整个后缀。
-                let count = rest.len().min(width as usize * 2 + 8).min(8192);
-                let mut fit = 0;
-                if unsafe {
-                    GetTextExtentExPointW(
-                        font.dc,
-                        rest.as_ptr(),
-                        count as i32,
-                        width,
-                        &mut fit,
-                        null_mut(),
-                        &mut SIZE::default(),
-                    )
-                } == 0
-                {
-                    return None;
-                }
-                n = (fit.max(1) as usize).min(count);
-                if n < rest.len() && (0xdc00..=0xdfff).contains(&rest[n]) {
-                    if n == 1 {
-                        n += 1;
-                    } else {
-                        n -= 1;
-                    }
-                }
-                max_width = max_width.max(font.measure(&rest[..n])?.0);
-            }
-            if let Some(i) = position.filter(|i| (start..=start + n).contains(i)) {
-                let advance = if i == start {
-                    0
-                } else {
-                    font.measure(&rest[..i - start])?.0
-                };
-                cursor = ((x + advance).min(r.r - 1), y);
-            }
-            starts.push((offset - line.len() - 1, start));
-            lines.push(rest[..n].to_vec());
-            y += height;
-            start += n;
-            if start == units.len() || y >= r.b {
-                break;
+/// 仅包含可见行，光标超出框底时为 None。bounds 是排版占用区，不含透明留白。
+pub(crate) struct Layout {
+    pub bounds: Area,
+    pub caret: Option<Pt>,
+    pub height: i32,
+    pub overflow: bool,
+    lines: Vec<Row>,
+}
+
+impl Mark {
+    /// 仅向下补足需要的高度，折行、字号和手动换行共享同一套度量。
+    pub(super) fn grow_text(&mut self) {
+        let Some(bottom) = self.auto_grow_to else {
+            return;
+        };
+        if self.b.1 < bottom && !self.content.is_empty() {
+            if let Some(l) = rows(self, bottom, None) {
+                self.b.1 = self.b.1.max(l.bounds.b);
             }
         }
     }
+}
+
+fn units_for(c: char) -> usize {
+    if c == '\t' {
+        4
+    } else {
+        c.len_utf16()
+    }
+}
+
+/// 将 GDI 返回的 UTF-16 长度对齐到完整字符，同时计算原文消耗的字节数。
+fn prefix(s: &str, fit: usize, force_first: bool) -> (usize, usize) {
+    let (mut bytes, mut units) = (0, 0);
+    for c in s.chars() {
+        let next = units + units_for(c);
+        if c == '\n' || (next > fit && !(force_first && units == 0)) {
+            break;
+        }
+        bytes += c.len_utf8();
+        units = next;
+        if units >= fit {
+            break;
+        }
+    }
+    (bytes, units)
+}
+
+/// 按文本框宽度折行。只测量可见行及其有限前缀，避免长文本拖动时反复展开整段。
+fn rows(m: &Mark, bottom: i32, caret: Option<usize>) -> Option<Layout> {
+    let font = Font::new(m.style)?;
+    let (em, height) = font.measure(&['汉' as u16])?;
+    let (x, mut y) = m.a;
+    let width = m.b.0 - x;
+    if width <= 0 || height <= 0 || bottom <= y {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut max_width = 1;
+    let mut cursor = None;
+    let mut start = 0;
+    let mut overflow = false;
+    // 先估算一行半角字符，遇到窄字符再扩展。每次提交给 ExtTextOutW 至多 8192 个单元。
+    let initial = (width as usize * 2 / em.max(1) as usize + 8).min(8192);
+    loop {
+        let rest = &m.content[start..];
+        let mut chars = rest.chars().take_while(|&c| c != '\n').peekable();
+        let mut limit = initial;
+        let mut units = Vec::with_capacity(initial.min(rest.len()));
+        let fit = loop {
+            while let Some(&c) = chars.peek() {
+                if units.len() + units_for(c) > limit {
+                    break;
+                }
+                chars.next();
+                if c == '\t' {
+                    units.extend([32; 4]);
+                } else {
+                    units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                }
+            }
+            let fit = font.fit(&units, width)?;
+            if fit < units.len() || chars.peek().is_none() || limit == 8192 {
+                break fit;
+            }
+            limit = (limit * 2).min(8192);
+        };
+        let (bytes, count) = prefix(rest, fit, true);
+        units.truncate(count);
+        let advance = if units.is_empty() {
+            0
+        } else {
+            font.measure(&units)?.0
+        };
+        max_width = max_width.max(advance.min(width));
+        let end = start + bytes;
+        let newline = m.content.as_bytes().get(end) == Some(&b'\n');
+        let last = end == m.content.len();
+        // 自动折行的交界位置属于下一行。光标超出框时隐藏，避免回到第一行。
+        if let Some(i) =
+            caret.filter(|&i| i >= start && (i < end || (i == end && (last || newline))))
+        {
+            let n = m
+                .content
+                .get(start..i)?
+                .chars()
+                .map(units_for)
+                .sum::<usize>();
+            let dx = if n == 0 {
+                0
+            } else {
+                font.measure(&units[..n])?.0
+            };
+            cursor = Some(((x + dx).min(m.b.0 - 1), y));
+        }
+        lines.push(Row {
+            start,
+            units,
+            width: advance,
+        });
+        y += height;
+        overflow |= advance > width || y > bottom;
+        if last || y >= bottom {
+            overflow |= !last;
+            break;
+        }
+        start = end + usize::from(newline);
+    }
     Some(Layout {
-        bounds: Area::at(x, m.a.1, max_width, y - m.a.1).intersect(r),
+        bounds: Area::at(x, m.a.1, max_width, y.min(bottom) - m.a.1),
         caret: cursor,
         height,
+        overflow: overflow && !m.content.is_empty(),
         lines,
-        starts,
     })
 }
 
-/// 将排版区内点击位置映射回原文，代理对和制表符均作为一个字符处理。
-pub(crate) fn caret_at(m: &Mark, r: Area, p: Pt) -> Option<usize> {
-    let layout = layout(m, r, None)?;
-    if !layout.bounds.has(p.0, p.1) {
+/// 预览、输出和点击定位共用同一个裁剪范围，自动换行不写回原文。
+pub(crate) fn layout(m: &Mark, caret: Option<usize>) -> Option<Layout> {
+    rows(m, m.b.1, caret)
+}
+
+/// 只命中该行实际排版的部分，行尾和框底留白允许点到下层标注。
+pub(super) fn hit(m: &Mark, p: Pt) -> bool {
+    if !m.bounds().has(p.0, p.1) {
+        return false;
+    }
+    layout(m, None).is_some_and(|l| {
+        let row = ((p.1 - m.a.1) / l.height) as usize;
+        l.lines
+            .get(row)
+            .is_some_and(|line| p.0 - m.a.0 < line.width)
+    })
+}
+
+/// 编辑期间整框接受点击，行尾留白落到该行末尾，末行下方落到文末。
+pub(crate) fn caret_at(m: &Mark, p: Pt) -> Option<usize> {
+    if !m.bounds().has(p.0, p.1) {
         return None;
     }
-    let row = ((p.1 - m.a.1) / layout.height) as usize;
-    let units = layout.lines.get(row)?;
-    let &(base, start) = layout.starts.get(row)?;
-    let mut fit = 0;
-    if !units.is_empty() {
-        let font = Font::new(m.style)?;
-        if unsafe {
-            GetTextExtentExPointW(
-                font.dc,
-                units.as_ptr(),
-                units.len() as i32,
-                p.0 - m.a.0,
-                &mut fit,
-                null_mut(),
-                &mut SIZE::default(),
-            )
-        } == 0
-        {
-            return None;
+    let l = layout(m, None)?;
+    let row = ((p.1 - m.a.1) / l.height) as usize;
+    let Some(line) = l.lines.get(row) else {
+        return Some(m.content.len());
+    };
+    let font = Font::new(m.style)?;
+    let dx = p.0 - m.a.0;
+    let fit = font.fit(&line.units, dx)?;
+    let rest = &m.content[line.start..];
+    let (bytes, n) = prefix(rest, fit, false);
+    let mut index = line.start + bytes;
+    // 单击字符右半边时放到字符后，代理对和制表符不可拆分。
+    if n < line.units.len() {
+        let c = m.content[index..].chars().next()?;
+        let left = if n == 0 {
+            0
+        } else {
+            font.measure(&line.units[..n])?.0
+        };
+        let right = font.measure(&line.units[..n + units_for(c)])?.0;
+        if dx - left >= right - dx {
+            index += c.len_utf8();
         }
-    }
-    let mut left = start + fit as usize;
-    let mut index = base;
-    for c in m.content[base..].chars() {
-        let width = if c == '\t' { 4 } else { c.len_utf16() };
-        if c == '\n' || left < width {
-            break;
-        }
-        left -= width;
-        index += c.len_utf8();
     }
     Some(index)
 }
@@ -211,7 +285,11 @@ pub(super) fn paint(
     tile: Area,
     mut blend: impl FnMut(i32, i32, u32),
 ) -> Option<()> {
-    let l = layout(m, r, None)?;
+    let tile = tile.intersect(r).intersect(m.bounds());
+    if !tile.valid() || m.content.is_empty() {
+        return Some(());
+    }
+    let l = layout(m, None)?;
     let cut = l.bounds.intersect(tile);
     if !cut.valid() {
         return Some(());
@@ -238,6 +316,7 @@ pub(super) fn paint(
                 return None;
             }
             for (i, line) in l.lines.iter().enumerate() {
+                let line = &line.units;
                 let top = m.a.1 + i as i32 * l.height;
                 let part = Area::at(cut.l, top, cut.w(), l.height).intersect(cut);
                 if !part.valid() || line.is_empty() {
@@ -287,7 +366,9 @@ pub(crate) unsafe fn position_ime(hw: HWND, l: &Layout) {
     if ctx.is_null() {
         return;
     }
-    let (x, y) = l.caret;
+    let (x, y) = l
+        .caret
+        .unwrap_or((l.bounds.r - 1, (l.bounds.b - l.height).max(l.bounds.t)));
     ImmSetCompositionWindow(
         ctx,
         &COMPOSITIONFORM {
