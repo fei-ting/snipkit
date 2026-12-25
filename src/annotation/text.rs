@@ -233,12 +233,16 @@ pub(crate) fn layout(m: &Mark, caret: Option<usize>) -> Option<Layout> {
     rows(m, m.b.1, caret)
 }
 
-/// 只命中该行实际排版的部分，行尾和框底留白允许点到下层标注。
+/// 命中可见文字行，行尾和框底留白允许点到下层标注。所有可见行均无宽度时，
+/// 整框保留命中入口，避免隐藏文字无法重新选中和恢复。
 pub(super) fn hit(m: &Mark, p: Pt) -> bool {
     if !m.bounds().has(p.0, p.1) {
         return false;
     }
     layout(m, None).is_some_and(|l| {
+        if l.lines.iter().all(|line| line.width == 0) {
+            return true;
+        }
         let row = ((p.1 - m.a.1) / l.height) as usize;
         l.lines
             .get(row)

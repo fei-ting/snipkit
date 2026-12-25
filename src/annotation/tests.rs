@@ -464,6 +464,45 @@ fn text_box_fixed_height_clips_pixels_and_undo_recovers_hidden_lines() {
 }
 
 #[test]
+fn text_box_with_only_clipped_rows_remains_reselectable() {
+    let mut e = Editor::default();
+    let area = canvas();
+    e.start_text((30, 10), None, area);
+    e.insert("\n甲");
+    e.end_text(true);
+
+    let auto = e.current().unwrap().clone();
+    let (_, line_height) = text::metrics(auto.style).unwrap();
+    assert!(auto.bounds().h() > line_height);
+    assert!(!text::hit(
+        &auto,
+        (auto.a.0 + 10, auto.a.1 + line_height / 2)
+    ));
+    let bottom = auto.handles()[6];
+    e.adjust(bottom, 0, Some(6));
+    e.track((bottom.0, auto.a.1 + line_height), area);
+    e.finish(|_| true);
+    let fixed = e.current().unwrap().clone();
+    assert_eq!(fixed.bounds().h(), line_height);
+    assert!(text::layout(&fixed, None).unwrap().overflow);
+    assert!(text::hit(
+        &fixed,
+        (fixed.a.0 + 10, fixed.a.1 + line_height / 2)
+    ));
+    assert!(!text::hit(
+        &fixed,
+        (fixed.bounds().r + 1, fixed.a.1 + line_height / 2)
+    ));
+
+    e.dismiss();
+    let point = (
+        fixed.a.0 + fixed.bounds().w() / 2,
+        fixed.a.1 + line_height / 2,
+    );
+    assert_eq!(e.hit(point, area, |_| 10), Some((0, None)));
+}
+
+#[test]
 fn text_box_moving_up_reveals_clipped_content_only_in_auto_mode() {
     let mut e = Editor::default();
     e.start_text((10, 195), None, canvas());
