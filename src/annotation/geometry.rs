@@ -403,11 +403,16 @@ impl Mark {
                 }
                 inside
             }
-            Pen | Mosaic => {
+            Pen => {
                 let mut hit = false;
-                self.segments(|a, b| {
-                    hit |= segment(pt, a, b) <= half + if self.tool == Pen { 3. } else { 0. }
-                });
+                self.segments(|a, b| hit |= segment(pt, a, b) <= half + 3.);
+                hit
+            }
+            Mosaic => {
+                // 屏幕指针落在整数像素坐标上，预览覆盖则按像素中心采样。
+                let pixel_center = (pt.0 + 0.5, pt.1 + 0.5);
+                let mut hit = false;
+                self.segments(|a, b| hit |= segment(pixel_center, a, b) <= half);
                 hit
             }
             Text => text::hit(self, p),

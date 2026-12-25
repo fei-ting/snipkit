@@ -272,6 +272,28 @@ fn mosaic_chunk_cache_matches_clipped_and_reversed_paths() {
 }
 
 #[test]
+fn mosaic_hit_testing_matches_displayed_pixel_coverage() {
+    let mut e = Editor {
+        active: Some(Mosaic),
+        ..Default::default()
+    };
+    e.change(Property::Size(12));
+    e.begin((0, 100), (4, 4));
+    e.track((100, 0), canvas());
+    e.finish(|_| true);
+    e.dismiss();
+
+    // 此像素中心到斜向笔迹的距离小于半径，整数坐标到笔迹的距离则略大于半径。
+    let pixel = (50, 41);
+    assert!(render::mosaic_pixel_covered(&e.items[0], pixel));
+    assert_eq!(e.hit(pixel, canvas(), |_| 10), Some((0, None)));
+
+    let outside = (50, 40);
+    assert!(!render::mosaic_pixel_covered(&e.items[0], outside));
+    assert_eq!(e.hit(outside, canvas(), |_| 10), None);
+}
+
+#[test]
 fn inward_stroke_and_tiled_composition_agree() {
     let r = Area::at(10, 20, 100, 100);
     for tool in [Rectangle, Oval] {

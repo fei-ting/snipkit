@@ -225,6 +225,13 @@ pub(super) fn mosaic_stroke_matches_path(m: &Mark, tile: Area) -> bool {
     cached == reference
 }
 
+#[cfg(test)]
+pub(super) fn mosaic_pixel_covered(m: &Mark, p: Pt) -> bool {
+    let mut covered = false;
+    stroke(m, Area::at(p.0, p.1, 1, 1), |_, _, _| covered = true);
+    covered
+}
+
 /// 检查涂抹足迹是否至少覆盖一个真实屏幕像素。
 pub(crate) fn covered(m: &Mark, r: Area, frames: &[Surface]) -> bool {
     frames.iter().any(|f| {
