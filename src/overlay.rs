@@ -151,6 +151,12 @@ fn adjustment_cursor(handle: Option<usize>) -> *const u16 {
     }
 }
 
+/// 第一击改变了交互状态，系统识别出的第二击仍属于原手势。
+enum FirstClick {
+    CommittedText,
+    LockedPreview,
+}
+
 /// 持有当前选区与各屏冻结画面，关闭时一并释放。
 pub(crate) struct Overlay {
     /// 虚拟桌面物理范围，原点可能为负数。
@@ -172,8 +178,7 @@ pub(crate) struct Overlay {
     ime_enabled: bool,
     composing: bool,
     surrogate: Option<u16>,
-    // 框外双击的第一次按下只提交文字，第二次按下不能继续触发复制。
-    text_click_consumed: bool,
+    first_click: Option<FirstClick>,
     last_range: Option<Area>,
     /// 只有已经画到屏幕的预览才能通过单击锁定。
     painted: Option<Area>,
@@ -223,7 +228,7 @@ impl Overlay {
             ime_enabled: true,
             composing: false,
             surrogate: None,
-            text_click_consumed: false,
+            first_click: None,
             last_range: None,
             levels,
             inspector: automation::Inspector::default(),
@@ -854,12 +859,22 @@ impl Overlay {
         let release = msg == WM_LBUTTONUP;
         let moving = msg == WM_MOUSEMOVE;
         let double = msg == WM_LBUTTONDBLCLK;
-        if !moving && !release && std::mem::take(&mut self.text_click_consumed) && double {
-            return false;
+        if msg == WM_LBUTTONDOWN {
+            self.first_click = None;
+        } else if double {
+            match self.first_click.take() {
+                Some(FirstClick::CommittedText) => return false,
+                Some(FirstClick::LockedPreview) => {
+                    // 新出现的工具栏可能盖住第一击，不能把第二击交给其按钮。
+                    return previous.selected().is_some_and(|a| a.has(x, y)) && self.confirm(hw);
+                }
+                None => {}
+            }
         }
         if previous.active() {
-            self.selection.track(p, self.limits(), release);
+            let snapped = self.selection.track(p, self.limits(), release);
             if release {
+                self.first_click = snapped.then_some(FirstClick::LockedPreview);
                 // 在选区外单击而没有拖出有效范围时也会失去原范围，不能再恢复旧对象。
                 let range = self.selection.selected();
                 if self.last_range != range {
@@ -953,7 +968,7 @@ impl Overlay {
                             }
                         } else {
                             self.editor.end_text(true);
-                            self.text_click_consumed = true;
+                            self.first_click = Some(FirstClick::CommittedText);
                         }
                     }
                     self.refresh(hw);
@@ -1157,7 +1172,13 @@ impl Overlay {
                 self.composing = self.editor.typing() && msg == WM_IME_STARTCOMPOSITION
             }
             WM_CHAR => self.character(hw, key as u16),
-            WM_KEYDOWN | WM_SYSKEYDOWN => return self.key(hw, key as u16),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // lParam 第 30 位表示此前已按下。一次 Enter 只确认一层，其他键保留连发。
+                if key == VK_RETURN as usize && l & (1 << 30) != 0 {
+                    return false;
+                }
+                return self.key(hw, key as u16);
+            }
             WM_CAPTURECHANGED if self.editor.dragging() || self.toolbar.drag.is_some() => {
                 self.cancel(hw);
             }
@@ -1312,6 +1333,58 @@ mod input_tests {
         }
         DestroyWindow(w);
     }
+
+    #[test]
+    fn held_enter_commits_text_only_until_a_fresh_press() {
+        unsafe {
+            exercise(|o, w| {
+                o.editor.start_text((70, 70), None, o.selection.display());
+                o.character(w, '甲' as u16);
+                let enter = VK_RETURN as usize;
+                assert!(!o.event(w, WM_KEYDOWN, enter, 1));
+                assert!(o.editor.locked() && !o.editor.typing() && o.error.is_none());
+                for msg in [WM_KEYDOWN, WM_SYSKEYDOWN] {
+                    assert!(!o.event(w, msg, enter, 0x4000_0001));
+                    assert!(o.error.is_none());
+                }
+                // 再次独立按下才尝试复制，空帧使确认在访问剪贴板前失败。
+                assert!(!o.event(w, WM_KEYDOWN, enter, 1));
+                assert!(o.error.is_some());
+            });
+        }
+    }
+
+    #[test]
+    fn smart_double_click_confirms_even_under_new_cancel_button() {
+        unsafe {
+            exercise(|o, w| {
+                let area = o.monitor((0, 0)).0;
+                o.selection = Selection::Hover(area);
+                o.painted = Some(area);
+                o.last_range = None;
+                o.toolbar.position = None;
+                let layout = o.layout(area);
+                let p = (
+                    layout.bar.l + scale(layout.dpi, 431),
+                    layout.bar.t + scale(layout.dpi, 26),
+                );
+                assert!(area.has(p.0, p.1));
+                assert_eq!(layout.hit(p), Some(Cancel));
+                assert!(!o.pointer(w, WM_LBUTTONDOWN, p));
+                assert!(!o.pointer(w, WM_LBUTTONUP, p));
+                assert_eq!(o.selection.selected(), Some(area));
+                assert!(!o.pointer(w, WM_MOUSEMOVE, p));
+                assert!(!o.pointer(w, WM_LBUTTONDBLCLK, p));
+                assert!(o.error.take().is_some());
+                assert!(!o.pointer(w, WM_LBUTTONUP, p));
+                assert!(o.error.is_none());
+                assert_eq!(o.selection.selected(), Some(area));
+                // 复制失败后，独立单击同一位置仍能取消。
+                assert!(o.pointer(w, WM_LBUTTONDOWN, p));
+            });
+        }
+    }
+
     #[test]
     fn menu_gesture_and_layered_cancel() {
         unsafe {
@@ -1566,6 +1639,8 @@ mod input_tests {
                 o.key(w, VK_DOWN);
                 o.key(w, VK_RETURN);
                 assert!(o.editor.typing() && o.toolbar.menu.is_none());
+                o.event(w, WM_KEYDOWN, VK_RETURN as usize, 0x4000_0001);
+                assert!(o.editor.typing());
                 o.key(w, VK_RETURN);
                 assert!(o.editor.locked() && !o.editor.typing() && o.error.is_none());
                 let m = o.editor.current().unwrap();

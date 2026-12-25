@@ -215,8 +215,9 @@ impl Selection {
         );
     }
 
-    /// 使用原始鼠标位置判断抖动，只有真正拖动后才把屏幕末列和末行扩展至排除边界。
-    pub(crate) fn track(&mut self, (x, y): (i32, i32), limits: Area, release: bool) {
+    /// 仅在本次松开通过单击锁定预览时返回 true。抖动按原始鼠标位置判断，
+    /// 只有真正拖动后才把屏幕末列和末行扩展至排除边界。
+    pub(crate) fn track(&mut self, (x, y): (i32, i32), limits: Area, release: bool) -> bool {
         let drag = match *self {
             Self::Pressed {
                 preview,
@@ -227,7 +228,7 @@ impl Selection {
                     if release {
                         *self = Self::Selected(preview);
                     }
-                    return;
+                    return release;
                 }
                 Drag {
                     original: Area::default(),
@@ -235,7 +236,7 @@ impl Selection {
                 }
             }
             Self::Dragging(d, _) => d,
-            _ => return,
+            _ => return false,
         };
         let x = if x == limits.r - 1 { limits.r } else { x };
         let y = if y == limits.b - 1 { limits.b } else { y };
@@ -247,6 +248,7 @@ impl Selection {
         } else {
             Self::Hover(Area::default())
         };
+        false
     }
 
     /// 意外失去捕获时丢弃未完成的手势，不把它解释成一次单击。
@@ -386,10 +388,10 @@ mod tests {
         let mut s = Selection::Hover(PANEL);
         assert_eq!(s.selected(), None);
         s.press((101, 100), Mode::New, Some((4, 4)));
-        s.track((98, 103), SCREEN, false);
+        assert!(!s.track((98, 103), SCREEN, false));
         assert_eq!(s.display(), PANEL);
         assert_eq!(s.selected(), None);
-        s.track((98, 103), SCREEN, true);
+        assert!(s.track((98, 103), SCREEN, true));
         assert_eq!(s.selected(), Some(PANEL));
     }
 
@@ -399,7 +401,7 @@ mod tests {
         s.press((300, 200), Mode::New, Some((4, 4)));
         s.track((308, 202), SCREEN, false);
         assert_eq!(s.display(), Area::at(300, 200, 8, 2));
-        s.track((302, 201), SCREEN, true);
+        assert!(!s.track((302, 201), SCREEN, true));
         assert_eq!(s.selected(), Some(Area::at(300, 200, 2, 1)));
     }
 
@@ -407,7 +409,7 @@ mod tests {
     fn release_alone_can_start_reverse_drag_and_bypass_allows_one_pixel() {
         let mut s = Selection::Hover(PANEL);
         s.press((300, 200), Mode::New, Some((4, 4)));
-        s.track((250, 140), SCREEN, true);
+        assert!(!s.track((250, 140), SCREEN, true));
         assert_eq!(s.selected(), Some(Area::at(250, 140, 50, 60)));
         let mut s = Selection::Hover(PANEL);
         s.press((300, 200), Mode::New, None);
