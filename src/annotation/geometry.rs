@@ -4,9 +4,6 @@ pub(super) type F = (f64, f64);
 pub(super) fn fp(p: Pt) -> F {
     (p.0 as f64, p.1 as f64)
 }
-pub(super) fn clamp(p: Pt, r: Area) -> Pt {
-    (p.0.clamp(r.l, r.r), p.1.clamp(r.t, r.b))
-}
 fn span(a: Pt, b: Pt) -> Area {
     Area {
         l: a.0.min(b.0),
@@ -260,10 +257,24 @@ impl Mark {
             mosaic.segments_intersecting(self.a, self.style.size, tile)
         })
     }
+    /// 箭尾中心和尖端必须落在有效像素上，框的外沿则允许贴到右、下排除边界。
+    fn coordinate_max(&self, r: Area) -> Pt {
+        if self.tool == Arrow {
+            (r.r - 1, r.b - 1)
+        } else {
+            (r.r, r.b)
+        }
+    }
+    /// 将新建或拖动的图形端点限制在非空选区内。
+    pub(super) fn clamp_endpoint(&self, p: Pt, r: Area) -> Pt {
+        let (right, bottom) = self.coordinate_max(r);
+        (p.0.clamp(r.l, right), p.1.clamp(r.t, bottom))
+    }
     pub(super) fn translate(&mut self, delta: Pt, r: Area) {
         let a = self.limits();
-        let dx = delta.0.clamp(r.l - a.l, r.r - a.r);
-        let dy = delta.1.clamp(r.t - a.t, r.b - a.b);
+        let (right, bottom) = self.coordinate_max(r);
+        let dx = delta.0.clamp(r.l - a.l, right - a.r);
+        let dy = delta.1.clamp(r.t - a.t, bottom - a.b);
         self.a = (self.a.0 + dx, self.a.1 + dy);
         self.b = (self.b.0 + dx, self.b.1 + dy);
     }
@@ -285,7 +296,7 @@ impl Mark {
             } else {
                 (old.b, old.a)
             };
-            let mut end = clamp((start.0 + delta.0, start.1 + delta.1), r);
+            let mut end = self.clamp_endpoint((start.0 + delta.0, start.1 + delta.1), r);
             if dist(anchor, end) < 24. {
                 let dir = if end == anchor { start } else { end };
                 let k = 24. / dist(anchor, dir);
@@ -298,7 +309,7 @@ impl Mark {
                         y += y.signum();
                     }
                 }
-                end = clamp((anchor.0 + x, anchor.1 + y), r);
+                end = self.clamp_endpoint((anchor.0 + x, anchor.1 + y), r);
                 if dist(anchor, end) < 24. {
                     return;
                 }

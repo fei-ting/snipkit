@@ -543,7 +543,7 @@ impl Editor {
         } else {
             g.visible |=
                 (p.0 - g.start.0).abs() > g.tolerance.0 || (p.1 - g.start.1).abs() > g.tolerance.1;
-            m.b = geometry::clamp(p, area);
+            m.b = m.clamp_endpoint(p, area);
         }
         g.last = p;
         dirty

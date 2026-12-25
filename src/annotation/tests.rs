@@ -171,10 +171,67 @@ fn arrow_dimensions_and_endpoints() {
         e.adjust((0, 0), 0, None);
         e.track((500, 500), canvas());
         e.finish(|_| true);
-        assert_eq!(e.items[0].a, (276, 200));
+        assert_eq!(e.items[0].a, (275, 199));
+        assert_eq!(e.items[0].b, (299, 199));
         e.undo();
         assert_eq!(e.items[0].a, (0, 0));
     }
+}
+
+#[test]
+fn arrow_endpoints_stay_inside_half_open_selection() {
+    let area = Area::at(10, 20, 100, 80);
+    let make_arrow = |a, b| {
+        let mut e = Editor {
+            active: Some(Arrow),
+            ..Default::default()
+        };
+        e.begin(a, (4, 4));
+        e.track(b, area);
+        e.finish(|_| true);
+        e
+    };
+    let last_pixel = (area.r - 1, area.b - 1);
+
+    let e = make_arrow((30, 40), (area.r + 100, area.b + 100));
+    assert_eq!(e.items[0].b, last_pixel);
+
+    let mut e = make_arrow((30, 40), (80, 60));
+    for (handle, point) in [(0, (30, 40)), (1, (80, 60))] {
+        e.adjust(point, 0, Some(handle));
+        e.track((area.r, area.b), area);
+        assert_eq!(e.current().unwrap().handles()[handle], last_pixel);
+        e.finish(|_| true);
+        assert_eq!(e.items[0].handles()[handle], last_pixel);
+        assert_eq!(e.hit(last_pixel, area, |_| 10), Some((0, Some(handle))));
+        e.undo();
+    }
+
+    e.adjust((50, 50), 0, None);
+    e.track((area.r + 100, area.b + 100), area);
+    e.finish(|_| true);
+    assert_eq!(e.items[0].a, (59, 79));
+    assert_eq!(e.items[0].b, last_pixel);
+}
+
+#[test]
+fn arrow_minimum_length_uses_only_pixels_inside_selection() {
+    let mut e = Editor::default();
+    // 选区最右列为 299，从 276 向右最多只能画出 23 px。
+    draw(&mut e, Arrow, (276, 50), (300, 50));
+    assert!(!e.locked() && !e.can_undo());
+    assert_eq!(e.active, Some(Arrow));
+    draw(&mut e, Arrow, (275, 50), (300, 50));
+    assert_eq!(e.items[0].b, (299, 50));
+
+    // 已有箭头调到最小长度时，若沿拖动方向仍放不下，保留上一个有效端点。
+    draw(&mut e, Arrow, (276, 50), (276, 100));
+    e.adjust((276, 100), 1, Some(1));
+    e.track((290, 50), canvas());
+    e.finish(|_| true);
+    assert_eq!(e.items[1].b, (276, 100));
+    e.undo();
+    assert_eq!(e.items.len(), 1);
 }
 
 #[test]
