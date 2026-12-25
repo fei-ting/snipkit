@@ -435,6 +435,59 @@ mod annotated_tests {
         }
     }
     #[test]
+    fn pen_sampling_density_does_not_change_preview_or_dib() {
+        let r = Area::at(10, 20, 96, 96);
+        let frames = [screen(r, |_, _| 0xffffff)];
+        let tile = Area::at(40, 50, 32, 32);
+        for &size in Tool::Pen.sizes() {
+            // 同一条斜线，分别只采集两端和逐像素采集。
+            let mut sparse = Editor::default();
+            draw(&mut sparse, Tool::Pen, r, (22, 32), (94, 104), size);
+            let expected = pixels(&frames, r, &sparse);
+            let mut dense = Editor::default();
+            dense.active = Some(Tool::Pen);
+            dense.change(Property::Size(size));
+            dense.begin((22, 32), (4, 4));
+            for i in 1..=72 {
+                dense.track((22 + i, 32 + i), r);
+            }
+            let mut preview = vec![0; 32 * 32];
+            read_region(&frames, tile, &mut preview);
+            render::compose(&dense, &frames, r, tile, &mut preview).unwrap();
+            dense.finish(|_| true);
+            let output = pixels(&frames, r, &dense);
+            let changed = output.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            assert_eq!(changed, 0, "{size} px 画笔的输出像素随采样密度变化");
+            for y in 0..32 {
+                let offset = (y + 30) * 96 + 30;
+                assert_eq!(&preview[y * 32..y * 32 + 32], &output[offset..offset + 32]);
+            }
+        }
+    }
+    #[test]
+    fn pen_retracing_blends_antialiased_edges_once_per_stroke() {
+        let r = Area::at(0, 0, 64, 64);
+        let frames = [screen(r, |_, _| 0xffffff)];
+        let mut e = Editor::default();
+        e.active = Some(Tool::Pen);
+        e.change(Property::Size(2));
+        e.change(Property::Color(0));
+        e.begin((8, 8), (4, 4));
+        e.track((72, 72), r);
+        let edge = 31 * 64 + 32;
+        let single = pixels(&frames, r, &e)[edge];
+        assert!(single > 0 && single < 0xffffff);
+
+        // 同一次按下期间出界再原路折返，仍为一笔。松开后重画才叠加颜色。
+        e.track((8, 8), r);
+        e.finish(|_| true);
+        assert_eq!(pixels(&frames, r, &e)[edge], single);
+        draw(&mut e, Tool::Pen, r, (8, 8), (56, 56), 2);
+        assert!(pixels(&frames, r, &e)[edge] < single);
+        e.undo();
+        assert_eq!(pixels(&frames, r, &e)[edge], single);
+    }
+    #[test]
     fn mosaic_uses_frozen_grid_and_recomputes_partial_blocks() {
         let r = Area::at(0, 0, 32, 16);
         let frames = [screen(r, |x, _| match x {

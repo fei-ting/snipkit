@@ -50,6 +50,35 @@ impl Canvas<'_> {
             }
         }
     }
+    /// 同一笔的线段共用圆笔头，暂借 BGRX 未使用的 X 通道取最大覆盖率。
+    fn pen(&mut self, m: &Mark) -> Option<()> {
+        let cut = m.bounds().intersect(self.tile);
+        if !cut.valid() {
+            return Some(());
+        }
+        // CF_DIB 的 BI_RGB 将最高字节定义为未使用的 X，颜色合成也只读取 BGR 三通道。
+        for y in cut.t..cut.b {
+            for x in cut.l..cut.r {
+                let i = self.index(x, y);
+                self.pixels[i] &= 0x00ff_ffff;
+            }
+        }
+        stroke(m, cut, |x, y, alpha| {
+            let i = self.index(x, y);
+            let previous = self.pixels[i] >> 24;
+            self.pixels[i] = (self.pixels[i] & 0x00ff_ffff) | (previous.max(alpha) << 24);
+        });
+        for y in cut.t..cut.b {
+            for x in cut.l..cut.r {
+                let i = self.index(x, y);
+                let alpha = self.pixels[i] >> 24;
+                if alpha != 0 {
+                    self.mix(x, y, m.style.color, alpha);
+                }
+            }
+        }
+        Some(())
+    }
     /// 按 8 × 8 子像素中心计覆盖率。水平区间一次换算，避免相切处残留极淡的额外像素。
     fn shape(&mut self, m: &Mark) -> Option<()> {
         let cut = m.bounds().intersect(self.tile);
@@ -296,7 +325,7 @@ pub(crate) fn compose(
         match m.tool {
             Rectangle => target.rectangle(m.bounds(), m.style.size, color),
             Oval | Arrow => target.shape(m)?,
-            Pen => stroke(m, tile, |x, y, a| target.mix(x, y, color, a)),
+            Pen => target.pen(m)?,
             Text => text::paint(m, area, tile, |x, y, a| target.mix(x, y, color, a))?,
             Mosaic => {}
         }
