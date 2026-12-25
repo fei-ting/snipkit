@@ -207,6 +207,71 @@ fn interrupted_pen_stays_one_object_and_overlap_uses_z_order() {
 }
 
 #[test]
+fn long_mosaic_preview_limits_repaint_and_segment_work_to_the_tip() {
+    let area = Area::at(0, 0, 1600, 100);
+    let mut e = Editor {
+        active: Some(Mosaic),
+        ..Default::default()
+    };
+    e.change(Property::Size(48));
+    e.begin((100, 50), (4, 4));
+    let mut dirty = Area::default();
+    for x in 101..=1100 {
+        dirty = e.track((x, 50), area);
+    }
+    assert!(dirty.w() <= 64 && dirty.h() <= 64, "dirty area {dirty:?}");
+    let m = e.current().unwrap();
+    assert!(
+        m.mosaic_segments_intersecting(Area::at(1060, 20, 80, 60)) <= 160,
+        "local preview should inspect only nearby chunks"
+    );
+    assert_eq!(m.render_bounds().intersect(m.bounds()), m.bounds());
+    let mut expected = 0;
+    m.segments(|_, _| expected += 1);
+    assert_eq!(m.mosaic_segments_intersecting(area), expected);
+    assert!(
+        expected >= 990,
+        "the full output still needs the complete trail"
+    );
+}
+
+#[test]
+fn mosaic_chunk_cache_matches_clipped_and_reversed_paths() {
+    let area = Area::at(0, 0, 220, 160);
+    for size in [12, 24, 48] {
+        let mut e = Editor {
+            active: Some(Mosaic),
+            ..Default::default()
+        };
+        e.change(Property::Size(size));
+        e.begin((20, 25), (4, 4));
+        for point in [
+            (80, 28),
+            (150, 43),
+            (250, 50),
+            (260, 60),
+            (140, 80),
+            (80, 110),
+            (79, 110),
+            (120, 60),
+            (150, 40),
+            (160, 40),
+        ] {
+            e.track(point, area);
+        }
+        let mark = e.current().unwrap();
+        assert!(render::mosaic_stroke_matches_path(mark, area));
+        for tile in [
+            Area::at(0, 0, 64, 64),
+            Area::at(100, 40, 70, 80),
+            Area::at(150, 75, 70, 80),
+        ] {
+            assert!(render::mosaic_stroke_matches_path(mark, tile));
+        }
+    }
+}
+
+#[test]
 fn inward_stroke_and_tiled_composition_agree() {
     let r = Area::at(10, 20, 100, 100);
     for tool in [Rectangle, Oval] {

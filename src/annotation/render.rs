@@ -1,5 +1,8 @@
 //! 预览块与 CF_DIB 共用的像素合成器。只从冻结原图取样，绝不读取遮罩或之前的涂抹结果。
-use super::{geometry::segment, *};
+use super::{
+    geometry::{fp, segment},
+    *,
+};
 use crate::capture::Surface;
 use std::collections::HashMap;
 
@@ -128,35 +131,100 @@ fn inset(a: f64, b: f64, y: f64, w: f64) -> f64 {
 }
 
 /// 访问圆笔头扫过的像素中心，快速斜划只扫描线段附近的窄带。
-fn stroke(m: &Mark, tile: Area, mut visit: impl FnMut(i32, i32, u32)) {
-    let radius = m.style.size as f64 / 2.;
+fn stroke_segment(
+    tool: Tool,
+    size: i32,
+    tile: Area,
+    a: (f64, f64),
+    b: (f64, f64),
+    visit: &mut impl FnMut(i32, i32, u32),
+) {
+    let radius = size as f64 / 2.;
     let pad = radius + 0.5;
-    m.segments(|a, b| {
-        let top = tile.t.max((a.1.min(b.1) - pad).floor() as i32);
-        let bottom = tile.b.min((a.1.max(b.1) + pad).ceil() as i32);
-        for y in top..bottom {
-            let py = y as f64 + 0.5;
-            let x_at = |sy: f64| a.0 + ((sy - a.1) / (b.1 - a.1)).clamp(0., 1.) * (b.0 - a.0);
-            let (s, t) = if a.1 == b.1 {
-                (a.0, b.0)
-            } else {
-                (x_at(py - pad), x_at(py + pad))
-            };
-            let left = tile.l.max((s.min(t) - pad).floor() as i32);
-            let right = tile.r.min((s.max(t) + pad).ceil() as i32);
-            for x in left..right {
-                let d = segment((x as f64 + 0.5, py), a, b);
-                if m.tool == Mosaic {
-                    if d <= radius {
-                        visit(x, y, 255);
-                    }
-                } else if d < pad {
-                    visit(x, y, ((pad - d).min(1.) * 255.).round() as u32);
+    let top = tile.t.max((a.1.min(b.1) - pad).floor() as i32);
+    let bottom = tile.b.min((a.1.max(b.1) + pad).ceil() as i32);
+    for y in top..bottom {
+        let py = y as f64 + 0.5;
+        let x_at = |sy: f64| a.0 + ((sy - a.1) / (b.1 - a.1)).clamp(0., 1.) * (b.0 - a.0);
+        let (s, t) = if a.1 == b.1 {
+            (a.0, b.0)
+        } else {
+            (x_at(py - pad), x_at(py + pad))
+        };
+        let left = tile.l.max((s.min(t) - pad).floor() as i32);
+        let right = tile.r.min((s.max(t) + pad).ceil() as i32);
+        for x in left..right {
+            let d = segment((x as f64 + 0.5, py), a, b);
+            if tool == Mosaic {
+                if d <= radius {
+                    visit(x, y, 255);
                 }
+            } else if d < pad {
+                visit(x, y, ((pad - d).min(1.) * 255.).round() as u32);
             }
         }
-    });
+    }
 }
+
+fn stroke(m: &Mark, tile: Area, mut visit: impl FnMut(i32, i32, u32)) {
+    let radius = m.style.size as f64 / 2.;
+    if m.tool == Mosaic {
+        let Some(mosaic) = &m.mosaic else {
+            return;
+        };
+        let pad = radius.ceil() as i32 + 1;
+        for chunk in &mosaic.chunks {
+            let Some(bounds) = chunk.bounds else {
+                continue;
+            };
+            if !Area::at(
+                m.a.0 + bounds.l - pad,
+                m.a.1 + bounds.t - pad,
+                bounds.w() + pad * 2,
+                bounds.h() + pad * 2,
+            )
+            .intersect(tile)
+            .valid()
+            {
+                continue;
+            }
+            for &(from, to) in &chunk.segments {
+                stroke_segment(
+                    Mosaic,
+                    m.style.size,
+                    tile,
+                    fp((m.a.0 + from.0, m.a.1 + from.1)),
+                    fp((m.a.0 + to.0, m.a.1 + to.1)),
+                    &mut visit,
+                );
+            }
+        }
+    } else {
+        m.segments(|a, b| {
+            stroke_segment(Pen, m.style.size, tile, a, b, &mut visit);
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn mosaic_stroke_matches_path(m: &Mark, tile: Area) -> bool {
+    let Some(length) = (tile.w() as usize).checked_mul(tile.h() as usize) else {
+        return false;
+    };
+    let mut cached = vec![false; length];
+    stroke(m, tile, |x, y, _| {
+        cached[(y - tile.t) as usize * tile.w() as usize + (x - tile.l) as usize] = true;
+    });
+    let mut reference = vec![false; length];
+    m.segments(|a, b| {
+        let mut mark = |x: i32, y: i32, _| {
+            reference[(y - tile.t) as usize * tile.w() as usize + (x - tile.l) as usize] = true;
+        };
+        stroke_segment(Mosaic, m.style.size, tile, a, b, &mut mark);
+    });
+    cached == reference
+}
+
 /// 检查涂抹足迹是否至少覆盖一个真实屏幕像素。
 pub(crate) fn covered(m: &Mark, r: Area, frames: &[Surface]) -> bool {
     frames.iter().any(|f| {

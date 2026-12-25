@@ -301,7 +301,7 @@ impl Overlay {
                 if !self
                     .editor
                     .visible()
-                    .any(|m| m.bounds().intersect(part).valid())
+                    .any(|m| m.render_bounds().intersect(part).valid())
                 {
                     continue;
                 }
@@ -899,7 +899,10 @@ impl Overlay {
             return false;
         } else if self.editor.dragging() {
             let a = previous.display();
-            self.damage_mark(hw);
+            let local_mosaic = self.editor.drawing_mosaic();
+            if !local_mosaic {
+                self.damage_mark(hw);
+            }
             // 虚拟桌面的末列和末行无法继续向外拖，允许外框贴到排除边界。
             let mut point = p;
             if matches!(
@@ -913,8 +916,14 @@ impl Overlay {
                     point.1 += 1;
                 }
             }
-            self.editor.track(point, a);
-            self.damage_mark(hw);
+            let dirty = self.editor.track(point, a);
+            if local_mosaic {
+                if dirty.valid() {
+                    Self::damage(hw, dirty, 0);
+                }
+            } else {
+                self.damage_mark(hw);
+            }
             if self.editor.active.is_some() {
                 self.cursor(hw, p, Mode::New, None, None);
             }

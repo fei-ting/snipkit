@@ -105,23 +105,62 @@ impl Mark {
             _ => true,
         }
     }
-    pub(super) fn extend(&mut self, prev: Pt, p: Pt, r: Area) {
+    pub(super) fn extend(&mut self, prev: Pt, p: Pt, r: Area) -> Area {
         if p == prev {
-            return;
+            return Area::default();
         }
         let Some((start, end)) = clipped(prev, p, r) else {
-            return;
+            return Area::default();
         };
         let offset = |q: Pt| (q.0 - self.a.0, q.1 - self.a.1);
-        let paths = Rc::make_mut(&mut self.paths);
-        if !r.has(prev.0, prev.1) {
-            paths.push(vec![offset(start)]);
-        }
-        if let Some(path) = paths.last_mut() {
-            if path.last() != Some(&offset(end)) {
-                path.push(offset(end));
+        let (start, end) = (offset(start), offset(end));
+        let new_path = !r.has(prev.0, prev.1);
+        let old_len = {
+            let paths = Rc::make_mut(&mut self.paths);
+            if new_path {
+                paths.push(vec![start]);
             }
+            let Some(path) = paths.last_mut() else {
+                return Area::default();
+            };
+            let old_len = path.len();
+            if path.last() == Some(&end) && !new_path {
+                return Area::default();
+            }
+            if path.last() != Some(&end) {
+                path.push(end);
+            }
+            old_len
+        };
+
+        if self.tool != Mosaic {
+            return Area::default();
         }
+        let Some(mosaic) = self.mosaic.as_mut() else {
+            return Area::default();
+        };
+        let mosaic = Rc::make_mut(mosaic);
+        if new_path {
+            mosaic.push(start, end);
+        } else {
+            // 单点路径原先缓存了圆点，开始延伸后改为相邻点间的线段。
+            if old_len == 1 {
+                mosaic.pop_last();
+            }
+            mosaic.push(start, end);
+        }
+
+        let left = start.0.min(end.0);
+        let right = start.0.max(end.0);
+        let top = start.1.min(end.1);
+        let bottom = start.1.max(end.1);
+        let pad = self.style.size / 2 + 1;
+        Area::at(
+            self.a.0 + left - pad,
+            self.a.1 + top - pad,
+            right - left + 2 * pad,
+            bottom - top + 2 * pad,
+        )
     }
     /// 画笔在采样点两侧轻度切角。命中、预览和输出复用同一中心线。
     pub(super) fn segments(&self, mut visit: impl FnMut(F, F)) {
@@ -196,6 +235,30 @@ impl Mark {
             _ => 0,
         };
         Area::at(a.l - pad, a.t - pad, a.w() + pad * 2, a.h() + pad * 2)
+    }
+    /// 合成可见性使用的快速边界。缓存范围只会扩大，可能比可见笔迹略宽。
+    pub(crate) fn render_bounds(&self) -> Area {
+        if self.tool != Mosaic {
+            return self.bounds();
+        }
+        let a = self
+            .mosaic
+            .as_ref()
+            .and_then(|mosaic| mosaic.bounds)
+            .unwrap_or_default();
+        let pad = self.style.size / 2;
+        Area::at(
+            self.a.0 + a.l - pad,
+            self.a.1 + a.t - pad,
+            a.w() + pad * 2,
+            a.h() + pad * 2,
+        )
+    }
+    #[cfg(test)]
+    pub(super) fn mosaic_segments_intersecting(&self, tile: Area) -> usize {
+        self.mosaic.as_ref().map_or(0, |mosaic| {
+            mosaic.segments_intersecting(self.a, self.style.size, tile)
+        })
     }
     pub(super) fn translate(&mut self, delta: Pt, r: Area) {
         let a = self.limits();

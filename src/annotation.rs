@@ -81,6 +81,7 @@ pub(crate) struct Mark {
     pub a: Pt,
     pub b: Pt,
     paths: Rc<Vec<Vec<Pt>>>,
+    mosaic: Option<Rc<MosaicCache>>,
     pub content: String,
     // 自动增高时记录锁定选区的下边界，手动定高后为 None。选区改变时旧历史已清空。
     auto_grow_to: Option<i32>,
@@ -97,6 +98,7 @@ impl Mark {
             } else {
                 vec![]
             }),
+            mosaic: (tool == Mosaic).then(|| Rc::new(MosaicCache::new((0, 0)))),
             content: String::new(),
             auto_grow_to: None,
         }
@@ -145,6 +147,99 @@ enum Undo {
     Restore(usize, Mark),
     Insert(usize, Mark),
     Clear(Vec<Mark>),
+}
+
+const MOSAIC_CHUNK_SEGMENTS: usize = 8;
+
+/// 以相对坐标保存马赛克线段，按短段分块供局部预览查询。
+#[derive(Debug, Clone, PartialEq)]
+struct MosaicChunk {
+    segments: Vec<(Pt, Pt)>,
+    bounds: Option<Area>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct MosaicCache {
+    chunks: Vec<MosaicChunk>,
+    bounds: Option<Area>,
+}
+
+impl MosaicCache {
+    fn new(point: Pt) -> Self {
+        let mut cache = Self::default();
+        cache.push(point, point);
+        cache
+    }
+
+    fn include(bounds: &mut Option<Area>, a: Pt, b: Pt) {
+        let line = Area {
+            l: a.0.min(b.0),
+            t: a.1.min(b.1),
+            r: a.0.max(b.0),
+            b: a.1.max(b.1),
+        };
+        *bounds = Some(bounds.map_or(line, |old| Area {
+            l: old.l.min(line.l),
+            t: old.t.min(line.t),
+            r: old.r.max(line.r),
+            b: old.b.max(line.b),
+        }));
+    }
+
+    fn push(&mut self, a: Pt, b: Pt) {
+        if self
+            .chunks
+            .last()
+            .is_none_or(|chunk| chunk.segments.len() == MOSAIC_CHUNK_SEGMENTS)
+        {
+            self.chunks.push(MosaicChunk {
+                segments: Vec::with_capacity(MOSAIC_CHUNK_SEGMENTS),
+                bounds: None,
+            });
+        }
+        let chunk = self.chunks.last_mut().expect("chunk was just created");
+        chunk.segments.push((a, b));
+        Self::include(&mut chunk.bounds, a, b);
+        Self::include(&mut self.bounds, a, b);
+    }
+
+    /// 活跃路径最后的线段会随新采样点替换，块内边界最多重算八条线段。
+    fn pop_last(&mut self) {
+        let Some(chunk) = self.chunks.last_mut() else {
+            return;
+        };
+        chunk.segments.pop();
+        if chunk.segments.is_empty() {
+            self.chunks.pop();
+            return;
+        }
+        chunk.bounds = None;
+        for &(a, b) in &chunk.segments {
+            Self::include(&mut chunk.bounds, a, b);
+        }
+    }
+
+    #[cfg(test)]
+    fn segments_intersecting(&self, origin: Pt, size: i32, tile: Area) -> usize {
+        let pad = size / 2 + 1;
+        self.chunks
+            .iter()
+            .filter(|chunk| {
+                let Some(bounds) = chunk.bounds else {
+                    return false;
+                };
+                Area::at(
+                    origin.0 + bounds.l - pad,
+                    origin.1 + bounds.t - pad,
+                    bounds.w() + pad * 2,
+                    bounds.h() + pad * 2,
+                )
+                .intersect(tile)
+                .valid()
+            })
+            .map(|chunk| chunk.segments.len())
+            .sum()
+    }
 }
 
 /// 每次有效编辑只存被改变的对象，不复制冻结画面。
@@ -423,11 +518,12 @@ impl Editor {
         });
     }
     /// 预览时不写历史。框和箭头一旦越过起点容差便不再退回单击状态。
-    pub(crate) fn track(&mut self, p: Pt, area: Area) {
+    pub(crate) fn track(&mut self, p: Pt, area: Area) -> Area {
         let (Some(g), Some(d)) = (&mut self.gesture, &mut self.draft) else {
-            return;
+            return Area::default();
         };
         let m = &mut d.mark;
+        let mut dirty = Area::default();
         if d.index.is_some() || g.text.is_some() {
             if let Some(id) = g.handle {
                 let delta = (p.0 - g.start.0, p.1 - g.start.1);
@@ -440,13 +536,26 @@ impl Editor {
                 m.translate((p.0 - g.last.0, p.1 - g.last.1), area);
             }
         } else if m.tool.continuous() {
-            m.extend(g.last, p, area);
+            let changed = m.extend(g.last, p, area);
+            if m.tool == Mosaic {
+                dirty = changed;
+            }
         } else {
             g.visible |=
                 (p.0 - g.start.0).abs() > g.tolerance.0 || (p.1 - g.start.1).abs() > g.tolerance.1;
             m.b = geometry::clamp(p, area);
         }
         g.last = p;
+        dirty
+    }
+
+    /// 新建中的马赛克按当前线段局部重绘。移动已有对象仍重绘新旧完整边界。
+    pub(crate) fn drawing_mosaic(&self) -> bool {
+        self.gesture.as_ref().is_some_and(|g| g.text.is_none())
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.index.is_none() && d.mark.tool == Mosaic)
     }
     /// 整笔移入屏幕间隙时舍弃预览，避免丢失可见马赛克。
     pub(crate) fn finish(&mut self, covered: impl FnOnce(&Mark) -> bool) {
