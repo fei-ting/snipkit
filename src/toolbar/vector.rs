@@ -49,6 +49,7 @@ struct Canvas {
     dc: HDC,
     origin: Pt,
     unit: f32,
+    action_text: bool,
 }
 impl Canvas {
     fn px(&self, v: f32) -> i32 {
@@ -283,11 +284,15 @@ impl Canvas {
             Cancel => {
                 line(1.7, (-24., -6.), &[Line(-12., 6.)])?;
                 line(1.7, (-24., 6.), &[Line(-12., -6.)])?;
-                self.label((x + 14., y + 5.5), "取消", 15., INK, false)?;
+                if self.action_text {
+                    self.label((x + 14., y + 5.5), "取消", 15., INK, false)?;
+                }
             }
             Copy => {
                 self.tick((x - 18., y), 0.74, WHITE)?;
-                self.label((x + 10., y + 5.5), "复制", 15., WHITE, true)?;
+                if self.action_text {
+                    self.label((x + 10., y + 5.5), "复制", 15., WHITE, true)?;
+                }
             }
             _ => {}
         }
@@ -430,6 +435,7 @@ pub(super) unsafe fn draw(dc: HDC, key: Key, origin: Pt, factor: i32, radius: i3
             dc,
             origin,
             unit: key.dpi as f32 * factor as f32 / 96.,
+            action_text: factor == 1,
         };
         let (w, h) = key.size;
         let bg = if matches!(key.content, Content::Notice(_)) {
@@ -498,4 +504,44 @@ pub(super) unsafe fn draw(dc: HDC, key: Key, origin: Pt, factor: i32, radius: i3
         return None;
     }
     result
+}
+
+/// 在按钮背景完成超采样合成后，以目标像素尺寸绘制操作文字。
+pub(super) unsafe fn draw_action_labels(dc: HDC, key: Key, origin: Pt, clip: Area) -> Option<()> {
+    if !matches!(key.content, Content::Bar { .. }) {
+        return Some(());
+    }
+    let saved = SaveDC(dc);
+    if saved == 0 {
+        return None;
+    }
+    let result = (|| {
+        if IntersectClipRect(dc, clip.l, clip.t, clip.r, clip.b) == ERROR as i32
+            || SetTextAlign(dc, TA_BASELINE | TA_CENTER) == GDI_ERROR as u32
+            || SetBkMode(dc, TRANSPARENT as i32) == 0
+        {
+            return None;
+        }
+        let canvas = Canvas {
+            dc,
+            origin,
+            unit: key.dpi as f32 / 96.,
+            action_text: true,
+        };
+        let mut ok = Some(());
+        bar_buttons(|action, r| {
+            if !matches!(action, Cancel | Copy) {
+                return;
+            }
+            let (x, y) = ((r.l + r.r) as f32 / 2., (r.t + r.b) as f32 / 2.);
+            ok = ok.and_then(|_| match action {
+                Cancel => canvas.label((x + 14., y + 5.5), "取消", 15., INK, false),
+                Copy => canvas.label((x + 10., y + 5.5), "复制", 15., WHITE, true),
+                _ => Some(()),
+            });
+        });
+        ok
+    })();
+    let restored = RestoreDC(dc, saved) != 0;
+    result.filter(|_| restored)
 }
