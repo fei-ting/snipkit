@@ -141,6 +141,8 @@ impl Cache {
                 },
             ) != 0
             {
+                // 按钮图形先完成 AlphaBlend，操作文字再直接落到最终窗口 DC。
+                let _ = vector::draw_action_labels(dc, key, (area.l, area.t), tile);
                 return;
             }
         }

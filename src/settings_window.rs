@@ -85,7 +85,7 @@ impl Editor {
         ]
     }
     pub(crate) unsafe fn paint(&self, hw: HWND, changed: bool) {
-        let p = Paint::begin(hw, self.dpi);
+        let p = Paint::begin_supersampled(hw, self.dpi);
         let a = |x, y, w, h| self.area(x, y, w, h);
         let pt = |x, y| (p.s(x), p.s(y));
         let [hot, toggle, cancel, save, _] = self.controls();
