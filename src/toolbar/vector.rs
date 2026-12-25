@@ -136,7 +136,7 @@ impl Canvas {
             "Microsoft YaHei UI"
         };
         unsafe {
-            // 使用灰度抗锯齿，防止缩小含 ClearType 子像素的文本时出现彩边。
+            // 超采样缓存用灰度抗锯齿，直接画到最终不透明画布时用 ClearType 保持字形锐度。
             let _font = Selected::new(
                 self.dc,
                 CreateFontW(
@@ -151,7 +151,11 @@ impl Canvas {
                     1,
                     0,
                     0,
-                    ANTIALIASED_QUALITY as u32,
+                    if self.action_text {
+                        CLEARTYPE_QUALITY as u32
+                    } else {
+                        ANTIALIASED_QUALITY as u32
+                    },
                     0,
                     wide(face).as_ptr(),
                 ),
